@@ -823,6 +823,8 @@ class Editor(Adw.ApplicationWindow):
         ag = Adw.PreferencesGroup(title="Action", description="What happens when you release on this item")
         page.add(ag)
         t, v, h = action_parts(it["action"])
+        if t == "none" and it.get("_type", "none") not in ("none", "custom"):
+            t = it["_type"]     # type picked, value not filled in yet
         types = ACTION_TYPES if t == "custom" else ACTION_TYPES[:-1]
         ag.add(combo_row("Type", types, t, lambda nt: self._set_type(it, nt, h)))
         self._value_rows(ag, it, t, v, h)
@@ -943,6 +945,7 @@ class Editor(Adw.ApplicationWindow):
     def _set_type(self, it, nt, h):
         default = {"builtin": "lock", "button": "middle", "script": (list_scripts() or [""])[0],
                    "mode": "next"}.get(nt, "")
+        it["_type"] = nt
         if nt == "builtin":
             self._set_builtin(it, default, h)
             return
