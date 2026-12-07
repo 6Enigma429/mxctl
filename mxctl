@@ -698,7 +698,7 @@ class RingItem:
 RING_FIELDS = {"enabled", "mode", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
                "items", "look", "layout", "name", "pages", "scroll_steps", "scroll_invert", "page_haptic"}
 PAGE_FIELDS = {"name", "layout", "items"}
-MAX_PAGES = 3          # main page + up to two more, switched with the scroll wheel while the ring is open
+MAX_PAGES = 10         # main page + up to nine more, switched with the scroll wheel while the ring is open
 LAYOUT_DEFAULTS = {"slots": 0, "shape": "circle", "start": "top", "spread": 180}
 LAYOUT_CHOICES = {"shape": ("circle", "arc"), "start": ("top", "between", "bottom")}
 LOOK_DEFAULTS = {
@@ -829,7 +829,7 @@ class RingConfig:
 
 
 class RingPage:
-    """One set of items. A ring has 1–3 pages; the scroll wheel switches between them while it is open."""
+    """One set of items. A ring has 1–10 pages; the scroll wheel switches between them while it is open."""
 
     def __init__(self, name: str, layout: dict, items: list, where: str):
         self.name = name
@@ -1599,7 +1599,7 @@ label = "Close window"
 icon = "window-close-symbolic"
 action = { builtin = "close-window", haptic = "DAMP_COLLISION" }
 
-# More pages (up to 2): hold the ring button and scroll to switch. Same look, own items and layout.
+# More pages (up to 9): hold the ring button and scroll to switch. Same look, own items and layout.
 # [[ring.pages]]
 # name = "Media"
 # layout = { slots = 4 }
