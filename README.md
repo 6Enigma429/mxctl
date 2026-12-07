@@ -18,6 +18,10 @@ A small daemon that unlocks the extra features of the **Logitech MX Master 4** o
   - Choose a full circle or an arc. Positions always stay mirror-symmetric to the vertical axis
     and evenly spaced.
   - Change colors, transparency, item and icon size, shapes, labels and the 3D effect.
+- **Ring pages**: up to three sets of items on one ring (a main page plus a second and an
+  optional third). While the ring is open, scroll the wheel (3 notches by default) to switch
+  pages; it wraps around. Dots on the ring show which page you are on. Outside the ring the
+  wheel scrolls as usual.
 - **Ring modes**: save complete rings (layout, look and items) as modes and switch between them
   in the editor, with `mxctl mode NAME`, or straight from the ring (`@next-mode`). Style presets
   (Classic, Midnight, Glass, Neon, Minimal, Arc) restyle the ring and keep your items.
@@ -142,7 +146,21 @@ slot   = 0
 label  = "Lock"
 icon   = "system-lock-screen-symbolic"
 action = "@lock"
+
+# a second page: hold the ring button and scroll to get here
+[[ring.pages]]
+name   = "Media"
+layout = { slots = 4 }
+
+[[ring.pages.items]]
+slot   = 0
+label  = "Play/Pause"
+icon   = "media-playback-start-symbolic"
+action = "@play-pause"
 ```
+
+Page switching is set with `scroll_steps` (notches per switch, `0` = off), `scroll_invert` and
+`page_haptic` under `[ring]`.
 
 An action can be any of the following:
 
@@ -158,7 +176,7 @@ An action can be any of the following:
 
 | Part | What it does |
 |---|---|
-| `mxctl` | HID++ 2.0 client. It diverts buttons via `REPROG_CONTROLS_V4` (0x1B04), reads raw XY for gestures, plays haptics via 0x19B0 and diverts the thumb wheel via 0x2150. Input is injected via uinput. |
+| `mxctl` | HID++ 2.0 client. It diverts buttons via `REPROG_CONTROLS_V4` (0x1B04), reads raw XY for gestures, plays haptics via 0x19B0 and diverts the thumb wheel via 0x2150. While a ring with several pages is open, it diverts the main wheel via 0x2121 and gives it back on release. Input is injected via uinput. |
 | `mxctl-editor` | GTK 4 / libadwaita editor for `ring.toml`. It reuses the parsing code from `mxctl` and can show the ring on screen for a quick check. |
 | `gnome-extension/` | Listens on `$XDG_RUNTIME_DIR/mxctl-ring.sock` for JSON lines and draws the ring with St/Clutter. `ring.js` is hot-reloaded when it changes, so you don't have to log out. |
 | `70-mxmaster.rules` | Gives the logged-in user access to Logitech hidraw nodes and `/dev/uinput` (`uaccess`). |

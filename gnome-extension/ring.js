@@ -3,7 +3,8 @@
 // Return value: the RingView class.
 //
 // items: [{label, icon, angle} | {empty: true, angle}]  – angle in degrees, 0 = top, clockwise
-// look:  see RingConfig.look in mxctl (all values optional)
+// look:  see RingConfig.look in mxctl (all values optional); with several pages also
+//        page, pages, page_name and switch (+1/-1 = page change in that direction, 0 = opening)
 const {GLib, St, Clutter, Mtk, Graphene, Main} = lib;
 
 const PAD = 16;
@@ -61,6 +62,10 @@ class RingView {
             dzLine: toRgba(look.dz_line, [1, 1, 1, 0.2]),
             dzFill: toRgba(look.dz_fill, [1, 1, 1, 0.03]),
             dzWidth: num(look.dz_width, 1, 0.5, 10),
+            pages: Math.round(num(look.pages, 1, 1, 9)),
+            page: Math.round(num(look.page, 0, 0, 8)),
+            pageName: typeof look.page_name === 'string' ? look.page_name : '',
+            switch: Math.sign(num(look.switch, 0, -1, 1)),
         };
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         const px = this.px = v => Math.round(v * scale);
@@ -68,7 +73,7 @@ class RingView {
         const size = this.size = 2 * L.radius + L.item * L.selScale + 2 * PAD + 2 * below;   // logical px
         const c = this.c = size / 2;
         this.items = items;
-        this.selected = -1;
+        this.selected = -2;     // forces the first select() below to set up the center label
         this.destroyed = false;
 
         const ang = items.map((it, i) => ((Number.isFinite(it.angle) ? it.angle : (360 * i) / items.length) * Math.PI) / 180);
@@ -217,6 +222,19 @@ class RingView {
         plate.add_child(origin);
         plate.add_child(this.tip);
 
+        // page indicator: one dot per page, above the center
+        if (L.pages > 1) {
+            const D = 7, G = 7, w = L.pages * D + (L.pages - 1) * G;
+            const [r, g, b] = L.linkRgba;
+            const rgb = `${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}`;
+            const row = new St.BoxLayout({x: px(c - w / 2), y: px(c - dz - 10 - D), style: `spacing: ${px(G)}px;`});
+            for (let k = 0; k < L.pages; k++) {
+                row.add_child(new St.Widget({width: px(D), height: px(D), style: `border-radius: ${D / 2}px; ` +
+                    `background-color: rgba(${rgb}, ${k === L.page ? 0.95 : 0.3});`}));
+            }
+            plate.add_child(row);
+        }
+
         const cw = Math.max(80, 2 * L.radius - L.item - 24), ch = L.labelSize * 2.9;
         this.label = new St.Label({style_class: 'mxring-center', text: '', style: this.labelStyle,
             x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
@@ -237,12 +255,20 @@ class RingView {
         Main.layoutManager.uiGroup.set_child_above_sibling(actor, null);
         actor.set_position(Math.round(x), Math.round(y));
         actor.set_pivot_point(0.5, 0.5);
-        actor.set_scale(0.85, 0.85);
-        actor.ease({opacity: Math.round(255 * L.opacity), scale_x: 1, scale_y: 1, duration: 120,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        if (L.switch) {
+            // page change: the new page slides in from the scroll direction, the ring stays in place
+            actor.opacity = Math.round(110 * L.opacity);
+            actor.translation_y = px(L.switch * 18);
+            actor.ease({opacity: Math.round(255 * L.opacity), translation_y: 0, duration: 140,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        } else {
+            actor.set_scale(0.85, 0.85);
+            actor.ease({opacity: Math.round(255 * L.opacity), scale_x: 1, scale_y: 1, duration: 120,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+        }
 
-        // tilt: current value glides smoothly to the target
-        this.tiltNow = [0, 0];
+        // tilt: current value glides smoothly to the target (a page change keeps the current tilt)
+        this.tiltNow = L.switch ? [vx, vy] : [0, 0];
         this.tiltTarget = [0, 0];
         this.tiltTimer = 0;
         this.move(vx, vy);
@@ -283,6 +309,8 @@ class RingView {
             text = this.items[index].label ?? '';
         }
         this.label.text = this.L.labels === 'center' ? text : '';
+        if (index < 0 && this.L.pages > 1)
+            this.label.text = this.L.pageName;     // nothing selected: show which page this is
         this.center.visible = this.label.text !== '';
     }
 

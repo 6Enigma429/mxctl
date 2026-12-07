@@ -41,7 +41,8 @@ def _load_mxctl():
 mx = _load_mxctl()
 
 GENERAL = {"mode": "", "enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
-           "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION"}
+           "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION",
+           "scroll_steps": 3, "scroll_invert": False, "page_haptic": "DAMP_STATE_CHANGE"}
 ACTION_TYPES = [
     ("none", "Nothing"), ("builtin", "Built-in action"), ("key", "Key combo"), ("command", "Shell command"),
     ("script", "Script"), ("app", "Launch app"), ("open", "Open URL / file / folder"),
@@ -115,37 +116,75 @@ def coerce(default, v):
     return v
 
 
+def _page_state(raw_page: dict, pg) -> dict:
+    lay = {k: coerce(d, raw_page.get("layout", {}).get(k, d)) for k, d in mx.LAYOUT_DEFAULTS.items()}
+    lay["slots"] = len(pg.slots)
+    return {"name": pg.name, "layout": lay,
+            "slots": [{"label": it.label, "icon": it.icon, "action": it.spec.get("action", "none"), "_auto": False}
+                      if it else None for it in pg.slots]}
+
+
 def state_from_raw(raw: dict) -> dict:
+    """Editor state. st["pages"] holds every page; st["slots"]/st["layout"] are the page being edited."""
     rc = mx.RingConfig(raw)     # raises ValueError if broken
     st = {k: raw.get(k, d) for k, d in GENERAL.items()}
-    st["layout"] = {k: coerce(d, raw.get("layout", {}).get(k, d)) for k, d in mx.LAYOUT_DEFAULTS.items()}
-    st["layout"]["slots"] = len(rc.slots)
     st["look"] = dict(rc.raw_look)
-    st["slots"] = [{"label": it.label, "icon": it.icon, "action": it.spec.get("action", "none"), "_auto": False}
-                   if it else None for it in rc.slots]
+    st["pages"] = [_page_state(r, pg) for r, pg in zip([raw] + list(raw.get("pages", [])), rc.pages)]
+    use_page(st, 0, sync=False)
     return st
 
 
+def sync_page(st: dict):
+    """Write the page being edited back into st["pages"] (its lists may have been replaced)."""
+    pg = st["pages"][st["page"]]
+    pg["slots"], pg["layout"] = st["slots"], st["layout"]
+
+
+def use_page(st: dict, k: int, sync=True):
+    if sync:
+        sync_page(st)
+    st["page"] = k
+    st["slots"], st["layout"] = st["pages"][k]["slots"], st["pages"][k]["layout"]
+
+
+def _items(pg: dict) -> list[dict]:
+    return [{"slot": i, "label": it["label"], "icon": it["icon"], "action": it["action"]}
+            for i, it in enumerate(pg["slots"]) if it]
+
+
 def raw_from_state(st: dict) -> dict:
+    sync_page(st)
+    main, more = st["pages"][0], st["pages"][1:]
     d = {k: st[k] for k in GENERAL}
-    d["layout"] = dict(st["layout"])
+    if more or main["name"] != "Main":
+        d["name"] = main["name"]
+    d["layout"] = dict(main["layout"])
     d["look"] = dict(st["look"])
-    d["items"] = [{"slot": i, "label": it["label"], "icon": it["icon"], "action": it["action"]}
-                  for i, it in enumerate(st["slots"]) if it]
+    d["items"] = _items(main)
+    if more:
+        d["pages"] = [{"name": pg["name"], "layout": dict(pg["layout"]), "items": _items(pg)} for pg in more]
     return d
 
 
 def dump_ring(st: dict) -> str:
+    d = raw_from_state(st)
     out = ["# mxctl action ring – written by mxctl-editor (`mxctl edit`).",
            "# Hand-editing is fine; the editor rewrites this file on save (comments are not kept).",
            "", "[ring]"]
-    out += [f"{k} = {tval(st[k])}" for k in GENERAL]
-    out += ["", "[ring.layout]"] + [f"{k} = {tval(v)}" for k, v in st["layout"].items()]
-    out += ["", "[ring.look]"] + [f"{k} = {tval(v)}" for k, v in st["look"].items()]
-    for i, it in enumerate(st["slots"]):
-        if it:
-            out += ["", "[[ring.items]]", f"slot = {i}", f"label = {tval(it['label'])}",
-                    f"icon = {tval(it['icon'])}", f"action = {tval(it['action'])}"]
+    out += [f"{k} = {tval(d[k])}" for k in list(GENERAL) + ["name"] if k in d]
+    out += ["", "[ring.layout]"] + [f"{k} = {tval(v)}" for k, v in d["layout"].items()]
+    out += ["", "[ring.look]"] + [f"{k} = {tval(v)}" for k, v in d["look"].items()]
+
+    def items(table, lst):
+        o = []
+        for it in lst:
+            o += ["", f"[[{table}]]"] + [f"{k} = {tval(it[k])}" for k in ("slot", "label", "icon", "action")]
+        return o
+    out += items("ring.items", d["items"])
+    for pg in d.get("pages", []):
+        out += ["", "# another page – hold the ring button and scroll to get here",
+                "[[ring.pages]]", f"name = {tval(pg['name'])}", f"layout = {tval(pg['layout'])}"]
+        out += items("ring.pages.items", pg["items"])
     return "\n".join(out) + "\n"
 
 
@@ -661,6 +700,8 @@ class Editor(Adw.ApplicationWindow):
 
         body = Gtk.Box()
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        self.pagebar = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER, margin_top=10)
+        left.append(self.pagebar)
         self.preview = RingPreview(self)
         left.append(self.preview)
         left.append(Gtk.Label(label="Click a position to edit it · drag an item onto another position to move it",
@@ -764,8 +805,78 @@ class Editor(Adw.ApplicationWindow):
             self.changed()
         return set_
 
+    # -- ring pages (switched with the scroll wheel while the ring is open) --
+    def _build_pagebar(self):
+        bar = self.pagebar
+        while (c := bar.get_first_child()):
+            bar.remove(c)
+        pages = self.state["pages"]
+        tg = Adw.ToggleGroup(tooltip_text="Ring pages – hold the ring button and scroll to switch between them")
+        for k, pg in enumerate(pages):
+            tg.add(Adw.Toggle(label=pg["name"] or f"Page {k + 1}", name=str(k)))
+        tg.set_active_name(str(self.state["page"]))
+        self.page_toggles = tg
+        tg.connect("notify::active-name", lambda g, _p: self._switch_page(int(g.get_active_name())))
+        bar.append(tg)
+        if len(pages) < mx.MAX_PAGES:
+            b = Gtk.Button(child=Adw.ButtonContent(icon_name="list-add-symbolic", label="Add page"),
+                           css_classes=["flat"],
+                           tooltip_text="Another set of items – scroll while the ring is open to switch")
+            b.connect("clicked", lambda *_: self._add_page())
+            bar.append(b)
+
+    def _switch_page(self, k):
+        if k == self.state["page"]:
+            return
+        use_page(self.state, k)
+        self.sel = 0
+        if self.page_toggles.get_active_name() != str(k):
+            self.page_toggles.set_active_name(str(k))
+        GLib.idle_add(lambda: (self.rebuild("item", "layout"), self.preview.queue_draw(), False)[2])
+
+    def _add_page(self):
+        st = self.state
+        sync_page(st)
+        n = len(st["pages"])
+        lay = dict(st["pages"][0]["layout"], slots=4)
+        st["pages"].append({"name": f"Page {n + 1}", "layout": lay, "slots": [dict(NEW_ITEM)] + [None] * 3})
+        use_page(st, n)
+        self.sel = 0
+        self._build_pagebar()
+        self.changed(rebuild=("item", "layout", "behavior"))
+        self.toast(f"Page {n + 1} added – hold the ring button and scroll {st['scroll_steps'] or 3} notches "
+                   "to get to it")
+
+    def _remove_page(self):
+        st = self.state
+        k = st["page"]
+        name = st["pages"][k]["name"]
+        dlg = Adw.AlertDialog(heading=f"Remove page “{name}”?", body="Its items are removed with it.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("remove", "Remove")
+        dlg.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def resp(_d, r):
+            if r != "remove" or k == 0 or k >= len(st["pages"]):
+                return
+            del st["pages"][k]
+            use_page(st, k - 1, sync=False)
+            self.sel = 0
+            self._build_pagebar()
+            self.changed(rebuild=("item", "layout", "behavior"))
+            self.toast(f"Page “{name}” removed – Save & apply to use it")
+        dlg.connect("response", resp)
+        dlg.present(self)
+
+    def _rename_page(self, name):
+        self.state["pages"][self.state["page"]]["name"] = name
+        self._build_pagebar()
+        self.changed()
+
     # -- pages --
     def rebuild(self, *names):
+        if not names:
+            self._build_pagebar()
         for name in names or self.wraps:
             w = self.wraps[name]
             # move focus away first: destroying a focused entry crashes GTK's Wayland input method
@@ -792,7 +903,9 @@ class Editor(Adw.ApplicationWindow):
             desc += " · on the mirror axis"
         elif mirror is not None:
             desc += f" · mirror image of position {mirror + 1}"
-        grp = Adw.PreferencesGroup(title=f"Position {i + 1} of {n}", description=desc)
+        pages = st["pages"]
+        title = f"Position {i + 1} of {n}" + (f" · {pages[st['page']]['name']}" if len(pages) > 1 else "")
+        grp = Adw.PreferencesGroup(title=title, description=desc)
         page.add(grp)
         it = st["slots"][i]
         if it is None:
@@ -1033,6 +1146,21 @@ class Editor(Adw.ApplicationWindow):
     def _page_layout(self):
         st, lay, lk = self.state, self.state["layout"], self.state["look"]
         page = Adw.PreferencesPage()
+        pages, k = st["pages"], st["page"]
+        pg = Adw.PreferencesGroup(title="This page" if len(pages) > 1 else "Page",
+                                  description="Each page has its own items and positions; the look is shared. "
+                                              "Hold the ring button and scroll to switch pages.")
+        page.add(pg)
+        name = Adw.EntryRow(title="Page name", text=pages[k]["name"])
+        name.connect("changed", lambda r: self._rename_page(r.get_text().strip() or f"Page {k + 1}"))
+        pg.add(name)
+        if k > 0:
+            rm = Adw.ButtonRow(title="Remove this page", css_classes=["destructive-action"])
+            rm.connect("activated", lambda *_: self._remove_page())
+            pg.add(rm)
+        elif len(pages) == 1:
+            pg.add(Adw.ActionRow(subtitle="Want more items? “Add page” above the preview adds a second "
+                                          "and third page.", css_classes=["dim-label"]))
         g = Adw.PreferencesGroup(title="Positions",
                                  description="Positions are always mirror-symmetric to the vertical axis "
                                              "and evenly spaced.")
@@ -1190,6 +1318,19 @@ class Editor(Adw.ApplicationWindow):
         page.add(g)
         g.add(combo_row("When the ring opens", HAPTICS, st["open_haptic"] or "", self.gset("open_haptic")))
         g.add(combo_row("When the selection changes", HAPTICS, st["hover_haptic"] or "", self.gset("hover_haptic")))
+        g.add(combo_row("When the page changes", HAPTICS, st["page_haptic"] or "", self.gset("page_haptic")))
+
+        n = len(st["pages"])
+        g = Adw.PreferencesGroup(title="Switching pages",
+                                 description=f"While the ring is open, the scroll wheel switches between its "
+                                             f"pages ({n} now) and wraps around. Outside the ring the wheel "
+                                             f"scrolls as usual." if n > 1 else
+                                 "Only used with more than one page – “Add page” above the preview.")
+        page.add(g)
+        g.add(spin_row("Scroll notches per page", st["scroll_steps"], 0, 10, 1, self.gset("scroll_steps"),
+                       subtitle="0 turns page switching off"))
+        g.add(combo_row("Direction", [(False, "Scroll down = next page"), (True, "Scroll up = next page")],
+                        bool(st["scroll_invert"]), self.gset("scroll_invert")))
         return page
 
 
@@ -1316,9 +1457,12 @@ class Editor(Adw.ApplicationWindow):
                 sock.sendall((json.dumps(m) + "\n").encode())
             except OSError:
                 pass
-        send({"cmd": "show", "selected": -1, "look": rc.look, "x": 0, "y": 0, "items": rc.show_items()})
-        filled = [k for k, s in enumerate(rc.slots) if s] or [0]
-        steps = [(rc.angles[k], k) for k in filled]
+        pno = self.state["page"]
+        pg = rc.pages[pno]
+        send({"cmd": "show", "selected": -1, "look": rc.look_for(pno), "x": 0, "y": 0,
+              "items": rc.show_items(pno)})
+        filled = [k for k, s in enumerate(pg.slots) if s] or [0]
+        steps = [(pg.angles[k], k) for k in filled]
         state = {"i": 0}
 
         def tick():

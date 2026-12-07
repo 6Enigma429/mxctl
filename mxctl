@@ -47,6 +47,7 @@ F_ROOT, F_FEATURE_SET, F_NAME = 0x0000, 0x0001, 0x0005
 F_BATTERY = 0x1004
 F_HAPTIC = 0x19B0
 F_REPROG = 0x1B04
+F_HIRES_WHEEL = 0x2121
 F_THUMBWHEEL = 0x2150
 
 FEATURE_NAMES = {
@@ -240,6 +241,19 @@ class Device:
     def thumbwheel_divert(self, on: bool):
         st = self.call(F_THUMBWHEEL, 1)
         self.call(F_THUMBWHEEL, 2, bytes([1 if on else 0, st[1]]))
+
+    # -- main wheel (HIRES_WHEEL): diverted only while a multi-page ring is open --
+    def wheel_mode(self) -> int:
+        return self.call(F_HIRES_WHEEL, 1)[0]
+
+    def wheel_multiplier(self) -> int:
+        return self.call(F_HIRES_WHEEL, 0)[0] or 1
+
+    def wheel_set_mode(self, mode: int, wait=True):
+        if wait:
+            self.call(F_HIRES_WHEEL, 2, bytes([mode]))
+        else:
+            self.send_nowait(F_HIRES_WHEEL, 2, bytes([mode]))
 
     # -- haptics --
     def haptic_waveforms(self) -> list[int]:
@@ -539,11 +553,17 @@ def script_path(name: str) -> Path:
     return p if p.is_absolute() else SCRIPTS_DIR / p
 
 
+# Under systemd every launched program gets its own scope – otherwise apps opened from the ring would
+# belong to mxmaster.service and be killed whenever the service restarts (e.g. "Save & apply").
+_SCOPE = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"] if os.environ.get("INVOCATION_ID") \
+    and any(os.access(os.path.join(d, "systemd-run"), os.X_OK) for d in os.get_exec_path()) else []
+
+
 def spawn(argv=None, shell: str | None = None):
+    cmd = ["/bin/sh", "-c", shell] if shell is not None else list(argv)
     try:
-        subprocess.Popen(shell if shell is not None else argv, shell=shell is not None, start_new_session=True,
-                         cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+        subprocess.Popen(_SCOPE + cmd, start_new_session=True, cwd=Path.home(), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         log.warning("could not start %s: %s", shell or argv, e)
 
@@ -676,7 +696,9 @@ class RingItem:
 
 
 RING_FIELDS = {"enabled", "mode", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
-               "items", "look", "layout"}
+               "items", "look", "layout", "name", "pages", "scroll_steps", "scroll_invert", "page_haptic"}
+PAGE_FIELDS = {"name", "layout", "items"}
+MAX_PAGES = 3          # main page + up to two more, switched with the scroll wheel while the ring is open
 LAYOUT_DEFAULTS = {"slots": 0, "shape": "circle", "start": "top", "spread": 180}
 LAYOUT_CHOICES = {"shape": ("circle", "arc"), "start": ("top", "between", "bottom")}
 LOOK_DEFAULTS = {
@@ -736,32 +758,26 @@ class RingConfig:
         self.tap = Action(d.get("tap", "none"))
         self.hover_haptic = parse_waveform(d.get("hover_haptic", "SUBTLE_COLLISION"))
         self.open_haptic = parse_waveform(d.get("open_haptic", "WHISPER_COLLISION"))
-        self.layout = lay = _typed("ring.layout", d.get("layout", {}), LAYOUT_DEFAULTS, LAYOUT_CHOICES)
         lk = _typed("ring.look", d.get("look", {}), LOOK_DEFAULTS, LOOK_CHOICES)
         self.raw_look = lk
-        items = [RingItem(i) for i in d.get("items", [])]
-
-        # slots: fixed positions, mirror-symmetric to the vertical axis and evenly spaced
-        n = lay["slots"] or max([len(items)] + [i.slot + 1 for i in items if i.slot is not None])
-        if not 2 <= n <= 12:
-            raise ValueError("[ring.layout] slots must be between 2 and 12")
-        if len(items) > n:
-            raise ValueError(f"[ring] has {len(items)} items but only {n} slots")
-        self.slots: list[RingItem | None] = [None] * n
-        for it in items:
-            if it.slot is not None:
-                if not 0 <= it.slot < n:
-                    raise ValueError(f"ring item {it.label!r}: slot {it.slot} does not exist (0–{n - 1})")
-                if self.slots[it.slot]:
-                    raise ValueError(f"ring items {self.slots[it.slot].label!r} and {it.label!r} share slot {it.slot}")
-                self.slots[it.slot] = it
-        free = (k for k in range(n) if self.slots[k] is None)
-        for it in items:
-            if it.slot is None:
-                self.slots[next(free)] = it
-        if not any(self.slots):
-            raise ValueError("[ring] needs at least one [[ring.items]]")
-        self.angles, self.gap = ring_angles(n, lay["shape"], lay["start"], lay["spread"])
+        self.scroll_steps = max(0, int(d.get("scroll_steps", 3)))   # wheel detents per page switch, 0 = off
+        self.scroll_invert = bool(d.get("scroll_invert", False))     # default: scrolling down = next page
+        self.page_haptic = parse_waveform(d.get("page_haptic", "DAMP_STATE_CHANGE"))
+        extra = d.get("pages", [])
+        if not isinstance(extra, list):
+            raise ValueError("[ring] pages must be a list of [[ring.pages]] tables")
+        if len(extra) > MAX_PAGES - 1:
+            raise ValueError(f"[ring] at most {MAX_PAGES - 1} extra pages ({MAX_PAGES} in total)")
+        self.pages = [RingPage(str(d.get("name", "") or "Main"), d.get("layout", {}), d.get("items", []), "ring")]
+        for k, pg in enumerate(extra, 2):
+            if not isinstance(pg, dict):
+                raise ValueError(f"[[ring.pages]] #{k - 1}: must be a table")
+            unknown = set(pg) - PAGE_FIELDS
+            if unknown:
+                raise ValueError(f"[[ring.pages]] #{k - 1}: unknown fields {', '.join(sorted(unknown))}")
+            name = str(pg.get("name", "") or f"Page {k}")
+            self.pages.append(RingPage(name, pg.get("layout", {}), pg.get("items", []), f"page “{name}”"))
+        lay = self.layout = self.pages[0].layout
 
         self.reach = max(1.2, lk["reach"])     # max. virtual pointer travel, in dead_zones
         self.look = {
@@ -784,18 +800,72 @@ class RingConfig:
             "tilt": lk["tilt"], "perspective": lk["perspective"], "dead": 1 / self.reach,
         }
 
+    # page 0 (the main page) – kept for callers that only know one page
+    slots = property(lambda s: s.pages[0].slots)
+    angles = property(lambda s: s.pages[0].angles)
+    gap = property(lambda s: s.pages[0].gap)
+
     @property
     def items(self) -> list[RingItem]:
-        return [i for i in self.slots if i]
+        """All items of all pages."""
+        return [i for pg in self.pages for i in pg.slots if i]
+
+    def show_items(self, page: int = 0) -> list[dict]:
+        return self.pages[page].show_items()
+
+    def look_for(self, page: int = 0, switch: int = 0) -> dict:
+        """Look for the display, plus the page indicator (switch = direction of a page change, 0 = opening)."""
+        pg = self.pages[page]
+        lk = dict(self.look, closed=pg.layout["shape"] == "circle")
+        if len(self.pages) > 1:
+            lk.update(page=page, pages=len(self.pages), page_name=pg.name, switch=switch)
+        return lk
+
+    def sector(self, x: float, y: float, page: int = 0) -> int:
+        """Slot for movement (x, y); -1 = center, empty slot or outside an arc."""
+        if math.hypot(x, y) < self.dead_zone:
+            return -1
+        return self.pages[page].sector(x, y)
+
+
+class RingPage:
+    """One set of items. A ring has 1–3 pages; the scroll wheel switches between them while it is open."""
+
+    def __init__(self, name: str, layout: dict, items: list, where: str):
+        self.name = name
+        self.layout = lay = _typed(f"{where}.layout", layout, LAYOUT_DEFAULTS, LAYOUT_CHOICES)
+        items = [RingItem(i) for i in items]
+        if not items:
+            raise ValueError(f"[{where}] needs at least one item")
+
+        # slots: fixed positions, mirror-symmetric to the vertical axis and evenly spaced
+        n = lay["slots"] or max([len(items)] + [i.slot + 1 for i in items if i.slot is not None])
+        if not 2 <= n <= 12:
+            raise ValueError(f"[{where}.layout] slots must be between 2 and 12")
+        if len(items) > n:
+            raise ValueError(f"[{where}] has {len(items)} items but only {n} slots")
+        self.slots: list[RingItem | None] = [None] * n
+        for it in items:
+            if it.slot is not None:
+                if not 0 <= it.slot < n:
+                    raise ValueError(f"{where} item {it.label!r}: slot {it.slot} does not exist (0–{n - 1})")
+                if self.slots[it.slot]:
+                    raise ValueError(f"{where} items {self.slots[it.slot].label!r} and {it.label!r} "
+                                     f"share slot {it.slot}")
+                self.slots[it.slot] = it
+        free = (k for k in range(n) if self.slots[k] is None)
+        for it in items:
+            if it.slot is None:
+                self.slots[next(free)] = it
+        if not any(self.slots):
+            raise ValueError(f"[{where}] needs at least one item")
+        self.angles, self.gap = ring_angles(n, lay["shape"], lay["start"], lay["spread"])
 
     def show_items(self) -> list[dict]:
         return [{"label": it.label, "icon": it.icon, "angle": round(a, 3)} if it else
                 {"empty": True, "angle": round(a, 3)} for it, a in zip(self.slots, self.angles)]
 
     def sector(self, x: float, y: float) -> int:
-        """Slot for movement (x, y); -1 = center, empty slot or outside an arc."""
-        if math.hypot(x, y) < self.dead_zone:
-            return -1
         ang = math.degrees(math.atan2(x, -y)) % 360
         dist = [abs((ang - a + 180) % 360 - 180) for a in self.angles]
         k = min(range(len(dist)), key=dist.__getitem__)
@@ -913,6 +983,8 @@ class Daemon:
         self.held: set[int] = set()
         self.diverted: dict[int, bool] = {}   # cid -> raw_xy
         self.tw_diverted = False
+        self.wheel = None                      # {"mult", "base"} when the main wheel can be diverted
+        self.wheel_on = False                  # main wheel currently diverted (ring with pages open)
         self.gest: dict[int, list] = {}        # cid -> [dx, dy, armed_dir]
         self.tw_acc = 0
         self.next_scan = 0.0
@@ -1008,9 +1080,11 @@ class Daemon:
         self.dev = None
         self.diverted.clear()
         self.tw_diverted = False
+        self.wheel_on = False
         self.next_scan = time.monotonic() + 2
 
     def release_everything(self):
+        self.wheel_set(False)
         for cid in list(self.held):
             self.on_release(cid)
         self.held.clear()
@@ -1059,6 +1133,12 @@ class Daemon:
             if want_tw and dev.has(F_THUMBWHEEL):
                 dev.thumbwheel_divert(True)
                 self.tw_diverted = True
+            self.wheel, self.wheel_on = None, False
+            if not self.watch and dev.has(F_HIRES_WHEEL):
+                mode = dev.wheel_mode()
+                if mode & 1:                     # left diverted (crash, mode switch) – give it back
+                    dev.wheel_set_mode(mode & ~1)
+                self.wheel = {"mult": dev.wheel_multiplier(), "base": mode & ~1}
             if self.cfg.haptic_level is not None and self.can_haptic and not self.watch:
                 dev.haptic_set_level(self.cfg.haptic_level)
             rcid = self.cfg.ring.button if self.cfg.ring and not self.watch else None
@@ -1082,6 +1162,12 @@ class Daemon:
                 self.dev.set_reporting(cid, False, False if controls[cid].raw_xy else None)
             except (HidppError, NoReply, KeyError) as e:
                 log.debug("restore %#x: %s", cid, e)
+        if self.wheel_on and self.wheel:
+            try:
+                self.dev.wheel_set_mode(self.wheel["base"])
+            except (HidppError, NoReply, Unsupported):
+                pass
+            self.wheel_on = False
         if self.tw_diverted:
             try:
                 self.dev.thumbwheel_divert(False)
@@ -1091,6 +1177,8 @@ class Daemon:
 
     def check(self):
         self.next_check = time.monotonic() + self.CHECK_INTERVAL
+        if self.wheel_on and not self.ring:
+            self.wheel_set(False)
         if not self.diverted:
             return
         cid = next(iter(self.diverted))
@@ -1140,6 +1228,9 @@ class Daemon:
             elif ev == 1:
                 dx, dy = struct.unpack(">hh", data[:4])
                 self.on_raw_xy(dx, dy)
+        elif feat == dev._fi.get(F_HIRES_WHEEL) and ev == 0:
+            delta = struct.unpack(">h", data[1:3])[0]
+            self.on_wheel(delta if data[0] & 0x10 or not self.wheel else delta * self.wheel["mult"])
         elif feat == dev._fi.get(F_THUMBWHEEL) and ev == 0:
             rot = struct.unpack(">h", data[:2])[0]
             self.on_thumbwheel(rot, data[4])
@@ -1154,7 +1245,9 @@ class Daemon:
         rc = self.cfg.ring
         if rc and cid == rc.button:
             self.ring = {"t0": time.monotonic(), "x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0,
-                         "shown": False, "sel": -1}
+                         "shown": False, "sel": -1, "page": 0, "acc": 0, "cool": 0.0}
+            if len(rc.pages) > 1 and rc.scroll_steps:
+                self.wheel_set(True)
             return
         bc = self.cfg.buttons.get(cid)
         if not bc:
@@ -1197,13 +1290,53 @@ class Daemon:
         return "down" if dy > 0 else "up"
 
     # -- action ring --
-    def ring_show(self):
+    def ring_show(self, switch: int = 0):
         r, rc = self.ring, self.cfg.ring
+        if not r["shown"] and not switch:
+            self.haptic(rc.open_haptic)
         r["shown"] = True
-        self.haptic(rc.open_haptic)
-        self.ring_ui.send({"cmd": "show", "selected": r["sel"], "look": rc.look,
+        self.ring_ui.send({"cmd": "show", "selected": r["sel"], "look": rc.look_for(r["page"], switch),
                            "x": r["vx"], "y": r["vy"],
-                           "items": rc.show_items()})
+                           "items": rc.show_items(r["page"])})
+
+    def ring_page(self, step: int):
+        """Switch to the next (+1) / previous (-1) page, wrapping around."""
+        r, rc = self.ring, self.cfg.ring
+        r["page"] = (r["page"] + step) % len(rc.pages)
+        r["sel"] = rc.sector(r["x"], r["y"], r["page"])
+        log.debug("ring page %d/%d: %s", r["page"] + 1, len(rc.pages), rc.pages[r["page"]].name)
+        self.haptic(rc.page_haptic)
+        self.ring_show(switch=step)
+
+    def wheel_set(self, on: bool):
+        """Divert the main wheel to us (ring open) or give it back to the system."""
+        if not self.wheel or not self.dev or on == self.wheel_on:
+            return
+        try:
+            self.dev.wheel_set_mode(self.wheel["base"] | (1 if on else 0), wait=False)
+            self.wheel_on = on
+        except (HidppError, NoReply, Unsupported, OSError) as e:
+            log.debug("wheel: %s", e)
+
+    def on_wheel(self, delta: int):
+        """Main wheel while diverted; delta in hi-res units (> 0 = turned up / away from you)."""
+        r, rc = self.ring, self.cfg.ring
+        if not r or not rc or len(rc.pages) < 2 or not rc.scroll_steps:
+            self.wheel_on = True         # should not be diverted: make sure it goes back
+            self.wheel_set(False)
+            return
+        now = time.monotonic()
+        if now < r["cool"]:
+            return
+        step = delta if rc.scroll_invert else -delta      # > 0 = towards the next page
+        if r["acc"] and (r["acc"] > 0) != (step > 0):
+            r["acc"] = 0                                  # direction changed: start counting again
+        r["acc"] += step
+        mult = self.wheel["mult"] if self.wheel else 1
+        if abs(r["acc"]) >= rc.scroll_steps * mult - mult // 2:
+            self.ring_page(1 if r["acc"] > 0 else -1)
+            r["acc"] = 0
+            r["cool"] = now + 0.25        # a fast spin does not race through all pages
 
     def ring_move(self, dx: int, dy: int):
         r, rc = self.ring, self.cfg.ring
@@ -1218,7 +1351,7 @@ class Daemon:
         r["vx"], r["vy"] = vx, vy
         if moved and r["shown"]:
             self.ring_ui.send({"cmd": "move", "x": vx, "y": vy})
-        sel = rc.sector(x, y)
+        sel = rc.sector(x, y, r["page"])
         if sel != r["sel"]:
             r["sel"] = sel
             if sel >= 0:
@@ -1231,13 +1364,14 @@ class Daemon:
     def ring_release(self):
         r, rc = self.ring, self.cfg.ring
         self.ring = None
+        self.wheel_set(False)
         if not r:
             return
         sel = r["sel"]
         if r["shown"]:
             self.ring_ui.send({"cmd": "hide", "activated": sel})
         if sel >= 0:
-            item = rc.slots[sel]
+            item = rc.pages[r["page"]].slots[sel]
             log.debug("Ring → %s (%s)", item.label, item.action.desc)
             item.action.fire(self)
         elif not r["shown"]:
@@ -1398,6 +1532,10 @@ dead_zone = 40             # mouse travel until an item is selected
 tap = "none"               # short tap without movement (e.g. "@overview")
 hover_haptic = "SUBTLE_COLLISION"
 open_haptic = "WHISPER_COLLISION"
+name = "Main"              # name of this (first) page
+scroll_steps = 3           # with extra pages: scroll wheel detents (while the ring is open) per page switch
+scroll_invert = false      # false: scrolling down = next page
+page_haptic = "DAMP_STATE_CHANGE"
 
 [ring.layout]              # positions are always mirror-symmetric to the vertical axis, evenly spaced
 slots = 3                  # number of positions (2–12); empty ones are allowed
@@ -1460,6 +1598,16 @@ slot = 2
 label = "Close window"
 icon = "window-close-symbolic"
 action = { builtin = "close-window", haptic = "DAMP_COLLISION" }
+
+# More pages (up to 2): hold the ring button and scroll to switch. Same look, own items and layout.
+# [[ring.pages]]
+# name = "Media"
+# layout = { slots = 4 }
+# [[ring.pages.items]]
+# slot = 0
+# label = "Play/Pause"
+# icon = "media-playback-start-symbolic"
+# action = "@play-pause"
 """
 
 EXAMPLE_SCRIPT = """\
