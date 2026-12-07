@@ -1,0 +1,97 @@
+# mxctl – Logitech MX Master 4 on Linux
+
+A small daemon that unlocks the extra features of the **Logitech MX Master 4** on Linux:
+
+- **Remap the extra buttons** (gesture button, haptic thumb panel, back/forward, …) to key combos,
+  mouse buttons, shell commands or scrolling
+- **Gestures**: hold a button and move the mouse up/down/left/right
+- **Haptic feedback**: play the mouse's built-in waveforms, set the strength, use them as feedback
+  for gestures and actions
+- **Action ring** (like the one in Logi Options+): hold the haptic thumb button and a radial menu
+  appears at the pointer. Move towards an item and release to run it. Each new selection gives a
+  haptic tick. The ring is drawn by a small GNOME Shell extension: a tilting 3D disc with a
+  direction vector.
+- **Thumb wheel** remapping (optional)
+- Works over the **Bolt receiver** and over **Bluetooth**, and switches between them automatically
+
+It talks HID++ 2.0 directly via `/dev/hidraw*` and injects input via `/dev/uinput`.
+It needs only Python ≥ 3.11 from the standard library, with no other dependencies.
+
+> Tested on Ubuntu 26.04 with GNOME 50 (Wayland). The daemon itself is desktop-independent.
+> Only the visual ring needs GNOME Shell 47–50. Without the extension, the ring still works
+> "blind" with haptic feedback.
+
+## Install
+
+```sh
+git clone https://github.com/6Enigma429/Maus.git ~/mxmaster
+cd ~/mxmaster
+./install.sh          # udev rule (sudo), systemd user service, GNOME extension, ~/.local/bin/mxctl
+mxctl info            # should show your mouse, battery, buttons and haptics
+systemctl --user enable --now mxmaster
+```
+
+After the first install, log out and back in once so GNOME Shell picks up the extension. Then run:
+
+```sh
+gnome-extensions enable mxctl-ring@mxmaster.local
+```
+
+## Usage
+
+```text
+mxctl info [--features]          device, connection, battery, buttons (CIDs), haptics
+mxctl watch                      show button presses, gestures and the thumb wheel live
+mxctl haptic                     list haptic waveforms
+mxctl haptic play HAPPY_ALERT    play one
+mxctl haptic level 60            set the strength (0 = off)
+mxctl haptic demo                play all of them
+mxctl run [-c CONFIG]            run the daemon (normally done by the systemd service)
+mxctl init-config [--force]      write the example config
+```
+
+`-v` logs actions and `-vv` logs raw HID++ packets. `-m NAME` selects another device by part of its name.
+
+## Configuration
+
+`~/.config/mxmaster/config.toml` is created on first start. The file has comments that explain
+every option. After editing it, run `systemctl --user restart mxmaster`.
+
+```toml
+[buttons.gesture]            # hold the gesture button and move
+tap   = "super"
+left  = "super+page_up"
+right = "super+page_down"
+
+[ring]
+button = "haptic"            # the haptic thumb panel opens the ring
+
+[[ring.items]]
+label  = "Terminal"
+icon   = "utilities-terminal-symbolic"
+action = { command = "ptyxis --new-window" }
+```
+
+## How it works
+
+| Part | What it does |
+|---|---|
+| `mxctl` | HID++ 2.0 client. It diverts buttons via `REPROG_CONTROLS_V4` (0x1B04), reads raw XY for gestures, plays haptics via 0x19B0 and diverts the thumb wheel via 0x2150. Input is injected via uinput. |
+| `gnome-extension/` | Listens on `$XDG_RUNTIME_DIR/mxctl-ring.sock` for JSON lines and draws the ring with St/Clutter. `ring.js` is hot-reloaded when it changes, so you don't have to log out. |
+| `70-mxmaster.rules` | Gives the logged-in user access to Logitech hidraw nodes and `/dev/uinput` (`uaccess`). |
+
+## Disclaimer
+
+This is an independent project. It is not affiliated with, endorsed by or supported by
+Logitech. "Logitech", "MX Master" and "Logi Options+" are trademarks of Logitech. They are used
+here only to describe which hardware this software works with. The HID++ protocol details come
+from publicly available documentation and open-source projects such as
+[Solaar](https://github.com/pwr-Solaar/Solaar) and from observing the device. No Logitech code
+or assets are included.
+
+Use at your own risk. mxctl only changes runtime settings such as button diversion and haptic
+strength. It does not write firmware.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

@@ -1,0 +1,7 @@
+{
+  "uuid": "mxctl-ring@mxmaster.local",
+  "name": "MX Master Action Ring",
+  "description": "Shows the mxctl action ring at the mouse pointer (hold the haptic thumb button).",
+  "shell-version": ["47", "48", "49", "50"],
+  "version": 1
+}

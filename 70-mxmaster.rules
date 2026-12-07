@@ -1,0 +1,7 @@
+# mxctl: access for the logged-in user (uaccess) to Logitech HID++ devices and uinput.
+# Logitech via USB/Bolt/Unifying receiver
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"
+# Logitech via Bluetooth
+SUBSYSTEM=="hidraw", KERNELS=="0005:046D:*", TAG+="uaccess"
+# virtual keyboard/mouse for the actions
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

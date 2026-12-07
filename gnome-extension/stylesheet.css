@@ -1,0 +1,29 @@
+.mxring-disc {
+  background-color: rgba(24, 24, 28, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mxring-item {
+  background-color: rgba(52, 52, 58, 0.95);
+  color: #f2f2f2;
+  border: 2px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+.mxring-item.selected {
+  background-color: -st-accent-color;
+  color: -st-accent-fg-color;
+  border-color: rgba(255, 255, 255, 0.55);
+}
+.mxring-item-text { font-size: 8pt; font-weight: bold; text-align: center; }
+.mxring-deadzone {
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  background-color: rgba(255, 255, 255, 0.03);
+}
+.mxring-center {
+  color: #ffffff;
+  background-color: rgba(0, 0, 0, 0.55);
+  border-radius: 8px;
+  padding: 3px 10px;
+  font-size: 10.5pt;
+  font-weight: bold;
+  text-align: center;
+}

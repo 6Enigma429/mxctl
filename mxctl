@@ -1,0 +1,1269 @@
+#!/usr/bin/env python3
+"""mxctl – extra buttons, gestures, thumb wheel and haptics of the Logitech MX Master 4 on Linux.
+
+Talks HID++ 2.0 directly to the mouse via /dev/hidraw* (through a Bolt receiver or Bluetooth)
+and generates key presses / mouse clicks via /dev/uinput. No dependencies besides Python >= 3.11.
+
+  mxctl info                    show device, battery, buttons (CIDs), haptics
+  mxctl watch                   show all divertable buttons + thumb wheel live
+  mxctl haptic [play X|level N|demo]
+  mxctl run [-c CONFIG]         daemon: apply the mapping from the config file
+  mxctl init-config             write an example config
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import fcntl
+import glob
+import json
+import math
+import logging
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+log = logging.getLogger("mxctl")
+pktlog = logging.getLogger("mxctl.hidpp")
+
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "mxmaster" / "config.toml"
+
+# ───────────────────────────── HID++ basics ─────────────────────────────
+SHORT, LONG, VLONG = 0x10, 0x11, 0x12
+MSG_LEN = {SHORT: 7, LONG: 20, VLONG: 64}
+SWID = (os.getpid() % 15) + 1  # software ID 1..15; 0 = notification from the device
+
+F_ROOT, F_FEATURE_SET, F_NAME = 0x0000, 0x0001, 0x0005
+F_BATTERY = 0x1004
+F_HAPTIC = 0x19B0
+F_REPROG = 0x1B04
+F_THUMBWHEEL = 0x2150
+
+FEATURE_NAMES = {
+    0x0000: "ROOT", 0x0001: "FEATURE_SET", 0x0003: "DEVICE_FW_VERSION", 0x0005: "DEVICE_NAME",
+    0x0007: "DEVICE_FRIENDLY_NAME", 0x0020: "CONFIG_CHANGE", 0x0021: "UNIQUE_ID", 0x1004: "UNIFIED_BATTERY",
+    0x1814: "CHANGE_HOST", 0x1815: "HOSTS_INFO", 0x19B0: "HAPTIC", 0x1B04: "REPROG_CONTROLS_V4",
+    0x1D4B: "WIRELESS_DEVICE_STATUS", 0x2110: "SMART_SHIFT", 0x2111: "SMART_SHIFT_ENHANCED",
+    0x2121: "HIRES_WHEEL", 0x2150: "THUMB_WHEEL", 0x2201: "ADJUSTABLE_DPI", 0x2250: "POINTER_SPEED",
+    0x00C2: "DFUCONTROL", 0x00D0: "DFU", 0x1802: "DEVICE_RESET", 0x1803: "GPIO_ACCESS", 0x1806: "CONFIG_DEVICE_PROPS",
+    0x1891: "OOBSTATE", 0x18A1: "LED_TEST", 0x1E00: "HIDDEN", 0x1E02: "ONBOARD_PROFILES_?", 0x1E22: "SPI_ACCESS",
+}
+
+RECEIVER_PIDS = {0xC52B, 0xC532, 0xC534, 0xC539, 0xC53A, 0xC53F, 0xC541, 0xC545, 0xC547, 0xC548}
+
+CONTROL_NAMES = {
+    0x50: "left", 0x51: "right", 0x52: "middle", 0x53: "back", 0x56: "forward",
+    0x5B: "scroll_left", 0x5D: "scroll_right", 0xC3: "gesture", 0xC4: "smartshift",
+    0xD7: "virtual_gesture", 0x1A0: "haptic",
+}
+CONTROL_IDS = {v: k for k, v in CONTROL_NAMES.items()}
+
+WAVEFORMS = {
+    "SHARP_STATE_CHANGE": 0x00, "DAMP_STATE_CHANGE": 0x01, "SHARP_COLLISION": 0x02, "DAMP_COLLISION": 0x03,
+    "SUBTLE_COLLISION": 0x04, "HAPPY_ALERT": 0x05, "ANGRY_ALERT": 0x06, "COMPLETED": 0x07, "SQUARE": 0x08,
+    "WAVE": 0x09, "FIREWORK": 0x0A, "MAD": 0x0B, "KNOCK": 0x0C, "JINGLE": 0x0D, "RINGING": 0x0E,
+    "WHISPER_COLLISION": 0x1B,
+}
+WAVEFORM_NAMES = {v: k for k, v in WAVEFORMS.items()}
+
+HIDPP10_ERRORS = {1: "invalid SubID", 2: "invalid address", 3: "invalid value", 4: "connect fail",
+                  5: "too many devices", 6: "already exists", 7: "busy", 8: "unknown device",
+                  9: "resource error", 10: "request unavailable", 11: "invalid param value", 12: "wrong pin"}
+HIDPP20_ERRORS = {1: "unknown", 2: "invalid argument", 3: "out of range", 4: "hardware error",
+                  5: "logitech internal", 6: "invalid feature index", 7: "invalid function", 8: "busy",
+                  9: "unsupported"}
+
+
+class HidppError(Exception):
+    def __init__(self, code: int, v10: bool):
+        self.code = code
+        table = HIDPP10_ERRORS if v10 else HIDPP20_ERRORS
+        super().__init__(f"HID++{'1.0' if v10 else '2.0'} error {code}: {table.get(code, '?')}")
+
+
+class NoReply(Exception):
+    pass
+
+
+class Unsupported(Exception):
+    pass
+
+
+class Transport:
+    """An open /dev/hidrawN with a HID++ interface."""
+
+    def __init__(self, path: str, product: int, hid_name: str):
+        self.path, self.product, self.hid_name = path, product, hid_name
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.backlog: collections.deque[bytes] = collections.deque()
+
+    @property
+    def is_receiver(self) -> bool:
+        return self.product in RECEIVER_PIDS or "receiver" in self.hid_name.lower()
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def read_raw(self, timeout: float) -> bytes | None:
+        r, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+        if not r:
+            return None
+        try:
+            data = os.read(self.fd, 64)
+        except BlockingIOError:
+            return None
+        if not data or data[0] not in MSG_LEN:
+            return None
+        pktlog.debug("<- %s", data.hex(" "))
+        return data
+
+    def send(self, rid: int, idx: int, sub: int, fn: int, params: bytes = b""):
+        msg = bytes([rid, idx, sub, fn]) + bytes(params)
+        msg = msg[: MSG_LEN[rid]].ljust(MSG_LEN[rid], b"\0")
+        pktlog.debug("-> %s", msg.hex(" "))
+        os.write(self.fd, msg)
+
+    def request(self, idx: int, sub: int, fn: int, params: bytes = b"", short=False, timeout=1.5) -> bytes:
+        self.send(SHORT if short else LONG, idx, sub, fn, params)
+        end = time.monotonic() + timeout
+        while (left := end - time.monotonic()) > 0:
+            r = self.read_raw(left)
+            if not r:
+                continue
+            if len(r) >= 6 and r[1] == idx:
+                if r[2] == sub and r[3] == fn:
+                    return r[4:]
+                if r[2] in (0x8F, 0xFF) and r[3] == sub and r[4] == fn:
+                    raise HidppError(r[5], v10=(r[2] == 0x8F))
+            self.backlog.append(r)
+        raise NoReply(f"no reply from {self.path} (index {idx:#x})")
+
+
+class Control:
+    def __init__(self, cid: int, tid: int, flags: int):
+        self.cid, self.tid, self.flags = cid, tid, flags
+
+    name = property(lambda s: CONTROL_NAMES.get(s.cid, f"cid_{s.cid:#x}"))
+    divertable = property(lambda s: bool(s.flags & 0x20))
+    raw_xy = property(lambda s: bool(s.flags & 0x100))
+    virtual = property(lambda s: bool(s.flags & 0x80))
+
+
+class Device:
+    def __init__(self, tr: Transport, idx: int):
+        self.tr, self.idx = tr, idx
+        self._fi: dict[int, int | None] = {F_ROOT: 0}
+        self.label = "?"
+
+    # -- basics --
+    def index(self, fid: int) -> int | None:
+        if fid not in self._fi:
+            r = self.tr.request(self.idx, 0, (0 << 4) | SWID, struct.pack(">H", fid))
+            self._fi[fid] = r[0] or None
+        return self._fi[fid]
+
+    def has(self, fid: int) -> bool:
+        try:
+            return self.index(fid) is not None
+        except (HidppError, NoReply):
+            return False
+
+    def call(self, fid: int, fn: int, params: bytes = b"", timeout=1.5) -> bytes:
+        i = self.index(fid)
+        if i is None:
+            raise Unsupported(f"feature {fid:#06x} not available")
+        return self.tr.request(self.idx, i, (fn << 4) | SWID, params, timeout=timeout)
+
+    def send_nowait(self, fid: int, fn: int, params: bytes = b""):
+        i = self.index(fid)
+        if i is None:
+            raise Unsupported(f"feature {fid:#06x} not available")
+        self.tr.send(LONG, self.idx, i, (fn << 4) | SWID, params)
+
+    def ping(self, timeout=0.6):
+        r = self.tr.request(self.idx, 0, (1 << 4) | SWID, b"\0\0\xAA", timeout=timeout)
+        return r[0], r[1]
+
+    def name(self) -> str:
+        n = self.call(F_NAME, 0)[0]
+        s = b""
+        while len(s) < n:
+            s += self.call(F_NAME, 1, bytes([len(s)]))[: n - len(s)]
+        return s.rstrip(b"\0").decode(errors="replace")
+
+    def features(self) -> list[tuple[int, int, int]]:
+        count = self.call(F_FEATURE_SET, 0)[0]
+        out = []
+        for i in range(1, count + 1):
+            r = self.call(F_FEATURE_SET, 1, bytes([i]))
+            out.append((i, struct.unpack(">H", r[:2])[0], r[3]))
+        return out
+
+    def battery(self) -> tuple[int, str]:
+        r = self.call(F_BATTERY, 1)
+        status = {0: "discharging", 1: "charging", 2: "charging (slow)", 3: "full", 4: "charge error"}.get(r[2], f"?{r[2]}")
+        return r[0], status
+
+    # -- buttons (REPROG_CONTROLS_V4) --
+    def controls(self) -> list[Control]:
+        n = self.call(F_REPROG, 0)[0]
+        out = []
+        for i in range(n):
+            r = self.call(F_REPROG, 1, bytes([i]))
+            cid, tid, f1, _pos, _grp, _gmask, f2 = struct.unpack(">HHBBBBB", r[:9])
+            out.append(Control(cid, tid, f1 | (f2 << 8)))
+        return out
+
+    def get_reporting(self, cid: int) -> int:
+        return self.call(F_REPROG, 2, struct.pack(">H", cid))[2]
+
+    def set_reporting(self, cid: int, divert: bool, raw_xy: bool | None = None):
+        flags = 0x02 | (0x01 if divert else 0)          # divert + "divert valid"
+        if raw_xy is not None:
+            flags |= 0x20 | (0x10 if raw_xy else 0)      # rawXY + "rawXY valid"
+        self.call(F_REPROG, 3, struct.pack(">HBH", cid, flags, 0))
+
+    # -- thumb wheel --
+    def thumbwheel_divert(self, on: bool):
+        st = self.call(F_THUMBWHEEL, 1)
+        self.call(F_THUMBWHEEL, 2, bytes([1 if on else 0, st[1]]))
+
+    # -- haptics --
+    def haptic_waveforms(self) -> list[int]:
+        mask = int.from_bytes(self.call(F_HAPTIC, 0)[4:8], "big")
+        return [i for i in range(32) if mask & (1 << i)]
+
+    def haptic_config(self) -> tuple[bool, int, bool]:
+        r = self.call(F_HAPTIC, 1)
+        return bool(r[0] & 1), r[1], bool(r[2] & 1)
+
+    def haptic_set_level(self, level: int):
+        level = max(0, min(100, int(level)))
+        _, _, four = self.haptic_config()
+        if four and level:
+            level = min((25, 50, 75, 100), key=lambda v: abs(v - level))
+        self.call(F_HAPTIC, 2, b"\x00\x32" if level == 0 else bytes([1, level]))
+
+    def haptic_play(self, wf: int, wait=False):
+        if wait:
+            self.call(F_HAPTIC, 4, bytes([wf]))
+        else:
+            self.send_nowait(F_HAPTIC, 4, bytes([wf]))
+
+
+def hidpp_nodes():
+    """All Logitech hidraw nodes with a HID++ interface (vendor page 0xFF00/0xFF43, report 0x10/0x11)."""
+    def num(p):
+        return int(re.sub(r"\D", "", p) or 0)
+    for sysdir in sorted(glob.glob("/sys/class/hidraw/hidraw*"), key=num):
+        try:
+            ue = Path(sysdir, "device/uevent").read_text()
+            desc = Path(sysdir, "device/report_descriptor").read_bytes()
+        except OSError:
+            continue
+        m = re.search(r"HID_ID=([0-9A-Fa-f]+):([0-9A-Fa-f]+):([0-9A-Fa-f]+)", ue)
+        if not m or int(m[2], 16) != 0x046D:
+            continue
+        # HID++: vendor page 0xFF00 (USB/receiver) or 0xFF43 (Bluetooth LE), report 0x10/0x11
+        if (b"\x06\x00\xff" not in desc and b"\x06\x43\xff" not in desc) or \
+                (b"\x85\x10" not in desc and b"\x85\x11" not in desc):
+            continue
+        nm = re.search(r"HID_NAME=(.*)", ue)
+        yield "/dev/" + os.path.basename(sysdir), int(m[3], 16), (nm[1] if nm else "")
+
+
+def find_device(match: str, quiet=False, exclude=()) -> Device | None:
+    denied = []
+    for path, pid, hname in hidpp_nodes():
+        if path in exclude:
+            continue
+        try:
+            tr = Transport(path, pid, hname)
+        except PermissionError:
+            denied.append(path)
+            continue
+        except OSError:
+            continue
+        for idx in (range(1, 7) if tr.is_receiver else [0xFF, *range(1, 7)]):
+            dev = Device(tr, idx)
+            try:
+                dev.ping()
+                nm = dev.name()
+            except (HidppError, NoReply, Unsupported):
+                continue
+            if match.lower() in nm.lower():
+                dev.label = nm
+                return dev
+            log.debug("ignoring %s on %s/%d", nm, path, idx)
+        tr.close()
+    if denied and not quiet:
+        log.error("no access to %s – udev rule installed? (see install.sh)", ", ".join(denied))
+    return None
+
+
+def link_kind(tr: Transport) -> str:
+    try:
+        bus = Path(f"/sys/class/hidraw/{os.path.basename(tr.path)}/device/uevent").read_text()
+        if "HID_ID=0005:" in bus:
+            return "Bluetooth"
+    except OSError:
+        pass
+    return "receiver" if tr.is_receiver else "USB"
+
+
+def enable_receiver_notifications(tr: Transport):
+    """HID++ 1.0 register 0x00: enable 'wireless notifications' so connection events (0x41) arrive."""
+    if not tr.is_receiver:
+        return
+    try:
+        cur = tr.request(0xFF, 0x81, 0x00, short=True)[:3]
+        want = bytes([cur[0], cur[1] | 0x01, cur[2]])
+        if want != cur:
+            tr.request(0xFF, 0x80, 0x00, want, short=True)
+    except (HidppError, NoReply) as e:
+        log.debug("receiver notifications: %s", e)
+
+
+# ───────────────────────────── uinput / keys ──────────────────────────────
+EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES = 0, 1, 6, 8, 11, 12
+UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT = 0x40045564, 0x40045565, 0x40045566
+UI_DEV_SETUP, UI_DEV_CREATE, UI_DEV_DESTROY = 0x405C5503, 0x5501, 0x5502
+
+_FALLBACK_CODES = {
+    "KEY_ESC": 1, "KEY_MINUS": 12, "KEY_EQUAL": 13, "KEY_BACKSPACE": 14, "KEY_TAB": 15, "KEY_ENTER": 28,
+    "KEY_LEFTCTRL": 29, "KEY_LEFTSHIFT": 42, "KEY_LEFTALT": 56, "KEY_SPACE": 57, "KEY_RIGHTCTRL": 97,
+    "KEY_SYSRQ": 99, "KEY_RIGHTALT": 100, "KEY_HOME": 102, "KEY_UP": 103, "KEY_PAGEUP": 104, "KEY_LEFT": 105,
+    "KEY_RIGHT": 106, "KEY_END": 107, "KEY_DOWN": 108, "KEY_PAGEDOWN": 109, "KEY_INSERT": 110,
+    "KEY_DELETE": 111, "KEY_MUTE": 113, "KEY_VOLUMEDOWN": 114, "KEY_VOLUMEUP": 115, "KEY_LEFTMETA": 125,
+    "KEY_RIGHTMETA": 126, "KEY_BACK": 158, "KEY_FORWARD": 159, "KEY_NEXTSONG": 163, "KEY_PLAYPAUSE": 164,
+    "KEY_PREVIOUSSONG": 165, "KEY_STOPCD": 166, "KEY_BRIGHTNESSDOWN": 224, "KEY_BRIGHTNESSUP": 225,
+    "KEY_MICMUTE": 248, "BTN_LEFT": 0x110, "BTN_RIGHT": 0x111, "BTN_MIDDLE": 0x112, "BTN_SIDE": 0x113,
+    "BTN_EXTRA": 0x114, "BTN_FORWARD": 0x115, "BTN_BACK": 0x116, "BTN_TASK": 0x117,
+}
+for _i, _c in enumerate("1234567890"):
+    _FALLBACK_CODES[f"KEY_{_c}"] = 2 + _i
+for _row, _start in (("QWERTYUIOP", 16), ("ASDFGHJKL", 30), ("ZXCVBNM", 44)):
+    for _i, _c in enumerate(_row):
+        _FALLBACK_CODES[f"KEY_{_c}"] = _start + _i
+for _i in range(10):
+    _FALLBACK_CODES[f"KEY_F{_i + 1}"] = 59 + _i
+_FALLBACK_CODES.update({"KEY_F11": 87, "KEY_F12": 88, **{f"KEY_F{13 + i}": 183 + i for i in range(12)}})
+
+
+def _load_codes() -> dict[str, int]:
+    codes = dict(_FALLBACK_CODES)
+    try:
+        txt = Path("/usr/include/linux/input-event-codes.h").read_text()
+        for name, val in re.findall(r"#define\s+((?:KEY|BTN)_\w+)\s+(0x[0-9a-fA-F]+|\d+)\b", txt):
+            codes[name] = int(val, 0)
+    except OSError:
+        pass
+    return codes
+
+
+CODES = _load_codes()
+KEY_ALIASES = {
+    "ctrl": "LEFTCTRL", "control": "LEFTCTRL", "shift": "LEFTSHIFT", "alt": "LEFTALT",
+    "altgr": "RIGHTALT", "super": "LEFTMETA", "meta": "LEFTMETA", "win": "LEFTMETA", "cmd": "LEFTMETA",
+    "esc": "ESC", "return": "ENTER", "del": "DELETE", "ins": "INSERT", "pgup": "PAGEUP",
+    "pgdn": "PAGEDOWN", "print": "SYSRQ", "play": "PLAYPAUSE", "next": "NEXTSONG",
+    "prev": "PREVIOUSSONG", "previous": "PREVIOUSSONG", "stop": "STOPCD",
+}
+MOUSE_BUTTONS = {"left": "BTN_LEFT", "right": "BTN_RIGHT", "middle": "BTN_MIDDLE", "back": "BTN_SIDE",
+                 "side": "BTN_SIDE", "forward": "BTN_EXTRA", "extra": "BTN_EXTRA", "task": "BTN_TASK"}
+
+
+def key_code(token: str) -> int:
+    t = token.strip()
+    if t.upper() in CODES:
+        return CODES[t.upper()]
+    base = KEY_ALIASES.get(t.lower(), t).upper().replace("-", "_")
+    for cand in (f"KEY_{base}", f"KEY_{base.replace('_', '')}"):
+        if cand in CODES:
+            return CODES[cand]
+    raise ValueError(f"unknown key: {token!r}")
+
+
+class UInput:
+    def __init__(self, name: str, keys, rels=()):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        for k in keys:
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, k)
+        if rels:
+            fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_REL)
+            for r in rels:
+                fcntl.ioctl(self.fd, UI_SET_RELBIT, r)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack("<HHHH80sI", 0x06, 0, 0, 1, name.encode()[:79], 0))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        self.down: set[int] = set()
+
+    def emit(self, typ: int, code: int, value: int, syn=True):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, typ, code, value))
+        if syn:
+            os.write(self.fd, struct.pack("llHHi", 0, 0, EV_SYN, 0, 0))
+
+    def key(self, code: int, down: bool):
+        (self.down.add if down else self.down.discard)(code)
+        self.emit(EV_KEY, code, 1 if down else 0)
+
+    def release_all(self):
+        for c in list(self.down):
+            self.key(c, False)
+
+    def close(self):
+        try:
+            self.release_all()
+            fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+# ───────────────────────────── actions / config ───────────────────────────────────
+def parse_waveform(v) -> int | None:
+    if v in (None, "", False):
+        return None
+    if isinstance(v, int):
+        return v
+    s = str(v).strip().upper().replace("-", "_").replace(" ", "_")
+    if s in WAVEFORMS:
+        return WAVEFORMS[s]
+    try:
+        return int(s, 0)
+    except ValueError:
+        raise ValueError(f"unknown haptic waveform: {v!r} (see `mxctl haptic`)") from None
+
+
+class Action:
+    """Action: key combo, mouse button, command, scrolling and/or haptics."""
+
+    def __init__(self, spec):
+        if isinstance(spec, str):
+            spec = {} if spec.lower() in ("", "none") else {"key": spec}
+        if not isinstance(spec, dict):
+            raise ValueError(f"invalid action: {spec!r}")
+        unknown = set(spec) - {"key", "button", "command", "haptic", "scroll", "hscroll"}
+        if unknown:
+            raise ValueError(f"unknown fields in action: {', '.join(sorted(unknown))}")
+        self.keys = [key_code(t) for t in spec["key"].split("+")] if spec.get("key") else []
+        b = spec.get("button")
+        self.button = CODES[MOUSE_BUTTONS.get(str(b).lower(), str(b).upper())] if b else None
+        self.command = spec.get("command")
+        self.haptic = parse_waveform(spec.get("haptic"))
+        self.scroll = int(spec.get("scroll", 0))
+        self.hscroll = int(spec.get("hscroll", 0))
+        self.desc = ", ".join(f"{k}={v}" for k, v in spec.items()) or "none"
+
+    def press(self, ctx: "Daemon"):
+        if self.haptic is not None:
+            ctx.haptic(self.haptic)
+        if self.keys and ctx.kbd:
+            for k in self.keys:
+                ctx.kbd.key(k, True)
+        if self.button and ctx.ptr:
+            ctx.ptr.key(self.button, True)
+        if self.scroll and ctx.ptr:
+            ctx.ptr.emit(EV_REL, REL_WHEEL, self.scroll, syn=False)
+            ctx.ptr.emit(EV_REL, REL_WHEEL_HI_RES, self.scroll * 120)
+        if self.hscroll and ctx.ptr:
+            ctx.ptr.emit(EV_REL, REL_HWHEEL, self.hscroll, syn=False)
+            ctx.ptr.emit(EV_REL, REL_HWHEEL_HI_RES, self.hscroll * 120)
+        if self.command:
+            log.info("starting: %s", self.command)
+            subprocess.Popen(self.command, shell=True, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def release(self, ctx: "Daemon"):
+        if self.keys and ctx.kbd:
+            for k in reversed(self.keys):
+                ctx.kbd.key(k, False)
+        if self.button and ctx.ptr:
+            ctx.ptr.key(self.button, False)
+
+    def fire(self, ctx: "Daemon"):
+        self.press(ctx)
+        self.release(ctx)
+
+    @property
+    def needs_kbd(self):
+        return bool(self.keys)
+
+    @property
+    def needs_ptr(self):
+        return bool(self.button or self.scroll or self.hscroll)
+
+
+GESTURE_DIRS = ("tap", "up", "down", "left", "right")
+
+
+class ButtonConfig:
+    def __init__(self, cid: int, spec: dict):
+        self.cid = cid
+        unknown = set(spec) - {"press", *GESTURE_DIRS}
+        if unknown:
+            raise ValueError(f"button {cid:#x}: unknown fields {', '.join(sorted(unknown))}")
+        self.gesture = {d: Action(spec[d]) for d in GESTURE_DIRS if d in spec}
+        if self.gesture and "press" in spec:
+            raise ValueError(f"button {cid:#x}: either 'press' or gestures (tap/up/down/left/right), not both")
+        self.press = Action(spec.get("press", "none")) if not self.gesture else None
+
+    def actions(self):
+        return list(self.gesture.values()) if self.gesture else [self.press]
+
+
+def resolve_cid(name: str) -> int:
+    if name.lower() in CONTROL_IDS:
+        return CONTROL_IDS[name.lower()]
+    try:
+        return int(name, 0)
+    except ValueError:
+        raise ValueError(f"unknown button {name!r} (names: {', '.join(CONTROL_IDS)} or a CID like 0x1a0)") from None
+
+
+class RingItem:
+    def __init__(self, spec: dict):
+        unknown = set(spec) - {"label", "icon", "action"}
+        if unknown:
+            raise ValueError(f"ring.items: unknown fields {', '.join(sorted(unknown))}")
+        self.label = str(spec.get("label", ""))
+        self.icon = str(spec.get("icon", ""))
+        self.action = Action(spec.get("action", "none"))
+
+
+class RingConfig:
+    def __init__(self, d: dict):
+        unknown = set(d) - {"button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic", "items", "look"}
+        if unknown:
+            raise ValueError(f"[ring]: unknown fields {', '.join(sorted(unknown))}")
+        self.button = resolve_cid(str(d.get("button", "haptic")))
+        self.delay = int(d.get("delay", 150)) / 1000
+        self.dead_zone = int(d.get("dead_zone", 40))
+        self.tap = Action(d.get("tap", "none"))
+        self.hover_haptic = parse_waveform(d.get("hover_haptic", "SUBTLE_COLLISION"))
+        self.open_haptic = parse_waveform(d.get("open_haptic", "WHISPER_COLLISION"))
+        self.items = [RingItem(i) for i in d.get("items", [])]
+        look = d.get("look", {})
+        unknown = set(look) - {"radius", "item_size", "tilt", "perspective", "vector_color", "vector_width", "reach"}
+        if unknown:
+            raise ValueError(f"[ring.look]: unknown fields {', '.join(sorted(unknown))}")
+        self.reach = float(look.get("reach", 3.0))     # max. virtual pointer travel, in dead_zones
+        self.look = {
+            "radius": int(look.get("radius", 135)),
+            "item": int(look.get("item_size", 56)),
+            "tilt": float(look.get("tilt", 18)),
+            "perspective": float(look.get("perspective", 900)),
+            "color": str(look.get("vector_color", "#ff3b30")),
+            "width": float(look.get("vector_width", 3)),
+            "dead": 1 / self.reach,
+        }
+        if not 2 <= len(self.items) <= 12:
+            raise ValueError("[ring] needs 2 to 12 [[ring.items]]")
+
+    def sector(self, x: float, y: float) -> int:
+        """Sector for movement (x, y); 0 = top, clockwise; -1 = center."""
+        if math.hypot(x, y) < self.dead_zone:
+            return -1
+        ang = math.degrees(math.atan2(x, -y)) % 360
+        n = len(self.items)
+        return int(round(ang / (360 / n))) % n
+
+
+class RingClient:
+    """Sends display commands to the GNOME extension (Unix socket, JSON lines)."""
+
+    PATH = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "mxctl-ring.sock"
+
+    def __init__(self):
+        self.sock = None
+        self.warned = False
+
+    def send(self, msg: dict):
+        data = (json.dumps(msg) + "\n").encode()
+        for _ in range(2):
+            if self.sock is None:
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+                    s.settimeout(0.2)
+                    s.connect(str(self.PATH))
+                    self.sock = s
+                except OSError as e:
+                    if not self.warned:
+                        log.warning("ring display not reachable (%s) – is the GNOME extension "
+                                    "mxctl-ring enabled? Selection still works (blind, with haptics).", e)
+                        self.warned = True
+                    return
+            try:
+                self.sock.sendall(data)
+                self.warned = False
+                return
+            except OSError:
+                self.sock.close()
+                self.sock = None
+
+
+class Config:
+    def __init__(self, data: dict):
+        dev = data.get("device", {})
+        self.match = dev.get("match", "MX Master")
+        self.haptic_level = dev.get("haptic_level")
+        g = data.get("gesture", {})
+        self.threshold = int(g.get("threshold", 50))
+        self.gesture_feedback = parse_waveform(g.get("feedback", "SUBTLE_COLLISION"))
+        self.buttons = {}
+        for name, spec in data.get("buttons", {}).items():
+            cid = resolve_cid(name)
+            self.buttons[cid] = ButtonConfig(cid, spec)
+        self.ring = RingConfig(data["ring"]) if data.get("ring") else None
+        if self.ring and self.ring.button in self.buttons:
+            raise ValueError("the ring button must not also be listed under [buttons]")
+        tw = data.get("thumbwheel")
+        self.thumbwheel = None
+        if tw:
+            self.thumbwheel = {
+                "step": int(tw.get("step", 5)),
+                "left": Action(tw.get("left", "none")),
+                "right": Action(tw.get("right", "none")),
+                "haptic": parse_waveform(tw.get("haptic")),
+                "invert": bool(tw.get("invert", False)),
+            }
+
+    @classmethod
+    def load(cls, path: Path) -> "Config":
+        with open(path, "rb") as f:
+            return cls(tomllib.load(f))
+
+    def all_actions(self):
+        acts = [a for b in self.buttons.values() for a in b.actions()]
+        if self.thumbwheel:
+            acts += [self.thumbwheel["left"], self.thumbwheel["right"]]
+        if self.ring:
+            acts += [self.ring.tap] + [i.action for i in self.ring.items]
+        return acts
+
+
+# ───────────────────────────── Daemon ─────────────────────────────
+class Daemon:
+    CHECK_INTERVAL = 15.0
+
+    def __init__(self, cfg: Config, watch=False):
+        self.cfg, self.watch = cfg, watch
+        self.dev: Device | None = None
+        self.kbd = self.ptr = None
+        self.held: set[int] = set()
+        self.diverted: dict[int, bool] = {}   # cid -> raw_xy
+        self.tw_diverted = False
+        self.gest: dict[int, list] = {}        # cid -> [dx, dy, armed_dir]
+        self.tw_acc = 0
+        self.next_scan = 0.0
+        self.next_check = 0.0
+        self.pending_apply = 0.0
+        self.waiting_logged = False
+        self.can_haptic = False
+        self.ring = None                       # active ring state
+        self.linked = True                     # receiver reports a radio link to the mouse
+        self.next_alt = 0.0                    # next search on other connections
+        self.ring_ui = RingClient() if cfg.ring and not watch else None
+        if not watch:
+            self._make_uinput()
+
+    def _make_uinput(self):
+        acts = self.cfg.all_actions()
+        try:
+            if any(a.needs_kbd for a in acts):
+                self.kbd = UInput("mxctl virtual keyboard", range(1, 256))
+            if any(a.needs_ptr for a in acts):
+                self.ptr = UInput("mxctl virtual pointer", range(0x110, 0x118),
+                                  (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES))
+        except OSError as e:
+            log.error("/dev/uinput not usable (%s) – key/click actions disabled. udev rule installed?", e)
+
+    # -- connection --
+    def try_connect(self):
+        dev = find_device(self.cfg.match, quiet=self.waiting_logged)
+        if not dev:
+            if not self.waiting_logged:
+                log.info("waiting for mouse (\"%s\") … (moving it wakes it up)", self.cfg.match)
+                self.waiting_logged = True
+            self.next_scan = time.monotonic() + 3
+            return
+        self.dev = dev
+        self.linked = True
+        self.waiting_logged = False
+        log.info("connected: %s via %s (%s, index %#x)", dev.label, link_kind(dev.tr), dev.tr.path, dev.idx)
+        enable_receiver_notifications(dev.tr)
+        self.apply()
+
+    def look_elsewhere(self):
+        """Mouse left the receiver – is it reachable via Bluetooth (another channel)?"""
+        self.next_alt = time.monotonic() + 3
+        alt = find_device(self.cfg.match, quiet=True, exclude={self.dev.tr.path})
+        if not alt:
+            return
+        log.info("mouse now reachable via %s – switching", link_kind(alt.tr))
+        self.release_everything()
+        self.dev.tr.close()
+        self.diverted.clear()
+        self.tw_diverted = False
+        self.dev = alt
+        self.linked = True
+        log.info("connected: %s via %s (%s, index %#x)", alt.label, link_kind(alt.tr), alt.tr.path, alt.idx)
+        enable_receiver_notifications(alt.tr)
+        self.apply()
+
+    def drop(self, why: str):
+        log.warning("connection lost: %s", why)
+        self.release_everything()
+        if self.dev:
+            self.dev.tr.close()
+        self.dev = None
+        self.diverted.clear()
+        self.tw_diverted = False
+        self.next_scan = time.monotonic() + 2
+
+    def release_everything(self):
+        for cid in list(self.held):
+            self.on_release(cid)
+        self.held.clear()
+        self.gest.clear()
+        if self.ring:
+            if self.ring["shown"]:
+                self.ring_ui.send({"cmd": "hide", "activated": -1})
+            self.ring = None
+        for u in (self.kbd, self.ptr):
+            if u:
+                u.release_all()
+
+    def apply(self):
+        dev = self.dev
+        try:
+            controls = {c.cid: c for c in dev.controls()}
+            self.can_haptic = dev.has(F_HAPTIC)
+            if self.watch:
+                targets = {cid: c.raw_xy for cid, c in controls.items()
+                           if c.divertable and cid not in (0x50, 0x51)}
+            else:
+                targets = {}
+                for cid, bc in self.cfg.buttons.items():
+                    c = controls.get(cid)
+                    if not c:
+                        log.warning("button %s does not exist on this device", CONTROL_NAMES.get(cid, hex(cid)))
+                        continue
+                    if not c.divertable:
+                        log.warning("button %s cannot be diverted", c.name)
+                        continue
+                    if bc.gesture and not c.raw_xy:
+                        log.warning("button %s has no gesture support (no raw XY) – only 'tap' is used", c.name)
+                    targets[cid] = bool(bc.gesture) and c.raw_xy
+                rc = self.cfg.ring
+                if rc:
+                    c = controls.get(rc.button)
+                    if not c or not c.divertable or not c.raw_xy:
+                        log.warning("ring button %s missing or without gesture support",
+                                    CONTROL_NAMES.get(rc.button, hex(rc.button)))
+                    else:
+                        targets[rc.button] = True
+            for cid, raw in targets.items():
+                dev.set_reporting(cid, True, raw if controls[cid].raw_xy else None)
+            self.diverted = targets
+            want_tw = self.watch or self.cfg.thumbwheel is not None
+            if want_tw and dev.has(F_THUMBWHEEL):
+                dev.thumbwheel_divert(True)
+                self.tw_diverted = True
+            if self.cfg.haptic_level is not None and self.can_haptic and not self.watch:
+                dev.haptic_set_level(self.cfg.haptic_level)
+            rcid = self.cfg.ring.button if self.cfg.ring and not self.watch else None
+            names = ", ".join(CONTROL_NAMES.get(c, hex(c)) + ("(Ring)" if c == rcid else "(+gestures)" if r else "")
+                              for c, r in targets.items())
+            log.info("diverted: %s%s", names or "–", " + thumb wheel" if self.tw_diverted else "")
+            self.pending_apply = 0.0
+            self.next_check = time.monotonic() + self.CHECK_INTERVAL
+        except (HidppError, NoReply) as e:
+            log.info("config not applicable yet (%s) – retrying later", e)
+            self.pending_apply = time.monotonic() + 10
+
+    def restore(self):
+        if not self.dev:
+            return
+        controls = None
+        for cid, raw in self.diverted.items():
+            try:
+                if controls is None:
+                    controls = {c.cid: c for c in self.dev.controls()}
+                self.dev.set_reporting(cid, False, False if controls[cid].raw_xy else None)
+            except (HidppError, NoReply, KeyError) as e:
+                log.debug("restore %#x: %s", cid, e)
+        if self.tw_diverted:
+            try:
+                self.dev.thumbwheel_divert(False)
+            except (HidppError, NoReply, Unsupported):
+                pass
+        self.diverted.clear()
+
+    def check(self):
+        self.next_check = time.monotonic() + self.CHECK_INTERVAL
+        if not self.diverted:
+            return
+        cid = next(iter(self.diverted))
+        try:
+            if not self.dev.get_reporting(cid) & 0x01:
+                log.info("diversion was reset – re-applying config")
+                self.apply()
+        except (HidppError, NoReply):
+            pass  # mouse is asleep
+
+    def haptic(self, wf: int | None):
+        if wf is None or not self.dev or not self.can_haptic:
+            return
+        try:
+            self.dev.haptic_play(wf)
+        except (HidppError, NoReply, Unsupported, OSError) as e:
+            log.debug("haptics: %s", e)
+
+    # -- events --
+    def handle(self, r: bytes):
+        dev = self.dev
+        if len(r) < 5 or r[1] != dev.idx:
+            return
+        if r[0] == SHORT and r[2] == 0x41:            # connection status from the receiver
+            if r[4] & 0x40:
+                log.info("mouse disconnected from receiver (asleep or channel switch)")
+                self.release_everything()
+                self.linked = False
+                self.next_alt = time.monotonic() + 1.5
+            else:
+                log.info("mouse (re)connected")
+                self.linked = True
+                self.pending_apply = time.monotonic() + 0.5
+            return
+        if r[0] not in (LONG, VLONG) or r[3] & 0x0F:   # notifications only (SWID 0)
+            return
+        feat, ev, data = r[2], r[3] >> 4, r[4:]
+        if feat == dev._fi.get(F_REPROG):
+            if ev == 0:
+                pressed = {c for c in struct.unpack(">4H", data[:8]) if c}
+                for c in sorted(pressed - self.held):
+                    self.held.add(c)
+                    self.on_press(c)
+                for c in sorted(self.held - pressed):
+                    self.held.discard(c)
+                    self.on_release(c)
+            elif ev == 1:
+                dx, dy = struct.unpack(">hh", data[:4])
+                self.on_raw_xy(dx, dy)
+        elif feat == dev._fi.get(F_THUMBWHEEL) and ev == 0:
+            rot = struct.unpack(">h", data[:2])[0]
+            self.on_thumbwheel(rot, data[4])
+
+    def on_press(self, cid: int):
+        name = CONTROL_NAMES.get(cid, hex(cid))
+        if self.watch:
+            print(f"  ▼ {name:<16} pressed    (CID {cid:#06x})", flush=True)
+            if self.diverted.get(cid):
+                self.gest[cid] = [0, 0, None]
+            return
+        rc = self.cfg.ring
+        if rc and cid == rc.button:
+            self.ring = {"t0": time.monotonic(), "x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0,
+                         "shown": False, "sel": -1}
+            return
+        bc = self.cfg.buttons.get(cid)
+        if not bc:
+            return
+        if bc.gesture:
+            self.gest[cid] = [0, 0, None]
+        else:
+            log.debug("%s → %s", name, bc.press.desc)
+            bc.press.press(self)
+
+    def on_release(self, cid: int):
+        name = CONTROL_NAMES.get(cid, hex(cid))
+        g = self.gest.pop(cid, None)
+        if self.watch:
+            extra = f"  movement dx={g[0]} dy={g[1]} → {self.direction(g) or 'tap'}" if g else ""
+            print(f"  ▲ {name:<16} released{extra}", flush=True)
+            return
+        rc = self.cfg.ring
+        if rc and cid == rc.button:
+            self.ring_release()
+            return
+        bc = self.cfg.buttons.get(cid)
+        if not bc:
+            return
+        if bc.gesture:
+            d = self.direction(g) if g else None
+            act = bc.gesture.get(d or "tap")
+            if act:
+                log.debug("%s %s → %s", name, d or "tap", act.desc)
+                act.fire(self)
+        else:
+            bc.press.release(self)
+
+    def direction(self, g) -> str | None:
+        dx, dy = g[0], g[1]
+        if max(abs(dx), abs(dy)) < self.cfg.threshold:
+            return None
+        if abs(dx) > abs(dy):
+            return "right" if dx > 0 else "left"
+        return "down" if dy > 0 else "up"
+
+    # -- action ring --
+    def ring_show(self):
+        r, rc = self.ring, self.cfg.ring
+        r["shown"] = True
+        self.haptic(rc.open_haptic)
+        self.ring_ui.send({"cmd": "show", "selected": r["sel"], "look": rc.look,
+                           "x": r["vx"], "y": r["vy"],
+                           "items": [{"label": i.label, "icon": i.icon} for i in rc.items]})
+
+    def ring_move(self, dx: int, dy: int):
+        r, rc = self.ring, self.cfg.ring
+        x, y = r["x"] + dx, r["y"] + dy
+        lim = rc.dead_zone * rc.reach               # virtual pointer stays close to the ring
+        mag = math.hypot(x, y)
+        if mag > lim:
+            x, y = x * lim / mag, y * lim / mag
+        r["x"], r["y"] = x, y
+        vx, vy = round(x / lim, 3), round(y / lim, 3)   # normalized to -1..1 for the display
+        moved = (vx, vy) != (r["vx"], r["vy"])
+        r["vx"], r["vy"] = vx, vy
+        if moved and r["shown"]:
+            self.ring_ui.send({"cmd": "move", "x": vx, "y": vy})
+        sel = rc.sector(x, y)
+        if sel != r["sel"]:
+            r["sel"] = sel
+            if sel >= 0:
+                self.haptic(rc.hover_haptic)
+            if r["shown"]:
+                self.ring_ui.send({"cmd": "select", "index": sel})
+        if not r["shown"] and sel >= 0:
+            self.ring_show()
+
+    def ring_release(self):
+        r, rc = self.ring, self.cfg.ring
+        self.ring = None
+        if not r:
+            return
+        sel = r["sel"]
+        if r["shown"]:
+            self.ring_ui.send({"cmd": "hide", "activated": sel})
+        if sel >= 0:
+            item = rc.items[sel]
+            log.debug("Ring → %s (%s)", item.label, item.action.desc)
+            item.action.fire(self)
+        elif not r["shown"]:
+            log.debug("ring button tapped → %s", rc.tap.desc)
+            rc.tap.fire(self)
+
+    def ring_tick(self) -> float:
+        """Show the ring after the delay; returns the time until the next deadline."""
+        r = self.ring
+        if not r or r["shown"]:
+            return 0.5
+        left = r["t0"] + self.cfg.ring.delay - time.monotonic()
+        if left <= 0:
+            self.ring_show()
+            return 0.5
+        return min(0.5, left)
+
+    def on_raw_xy(self, dx: int, dy: int):
+        if self.ring:
+            self.ring_move(dx, dy)
+        for cid, g in self.gest.items():
+            g[0] += dx
+            g[1] += dy
+            d = self.direction(g)
+            if d and d != g[2]:
+                g[2] = d
+                bc = self.cfg.buttons.get(cid)
+                if self.watch or (bc and d in bc.gesture):
+                    self.haptic(self.cfg.gesture_feedback)
+
+    def on_thumbwheel(self, rot: int, status: int):
+        if self.watch:
+            if rot:
+                print(f"  ◆ thumb wheel {rot:+d}  (status {status})", flush=True)
+            return
+        tw = self.cfg.thumbwheel
+        if not tw:
+            return
+        if status == 1:  # movement starts
+            self.tw_acc = 0
+        self.tw_acc += -rot if tw["invert"] else rot
+        while abs(self.tw_acc) >= tw["step"]:
+            side = "right" if self.tw_acc > 0 else "left"
+            self.tw_acc -= tw["step"] if self.tw_acc > 0 else -tw["step"]
+            self.haptic(tw["haptic"])
+            tw[side].fire(self)
+
+    # -- main loop --
+    def run(self):
+        try:
+            while True:
+                now = time.monotonic()
+                if self.dev is None:
+                    if now >= self.next_scan:
+                        self.try_connect()
+                    if self.dev is None:
+                        time.sleep(0.5)
+                    continue
+                if self.pending_apply and now >= self.pending_apply:
+                    self.apply()
+                elif now >= self.next_check:
+                    self.check()
+                if not self.linked and now >= self.next_alt:
+                    self.look_elsewhere()
+                    if self.dev is None:
+                        continue
+                tr = self.dev.tr
+                try:
+                    while self.dev and tr.backlog:
+                        self.handle(tr.backlog.popleft())
+                    r = tr.read_raw(self.ring_tick())
+                    if r:
+                        self.handle(r)
+                except OSError as e:
+                    self.drop(str(e))
+        finally:
+            self.release_everything()
+            self.restore()
+            for u in (self.kbd, self.ptr):
+                if u:
+                    u.close()
+
+
+# ───────────────────────────── CLI ─────────────────────────────
+DEFAULT_CONFIG = """\
+# mxctl config – after changes:  systemctl --user restart mxmaster
+#
+# An action is either a key combo as text ("ctrl+c", "super", "volumeup", "f13")
+# or a table with any of these fields:
+#   key     = "ctrl+shift+t"        key combo (names as in linux/input-event-codes.h without KEY_)
+#   button  = "middle"              mouse button: left right middle back forward
+#   command = "gnome-calculator"    run a shell command
+#   scroll  = 3 / hscroll = -3      scroll (in detents)
+#   haptic  = "HAPPY_ALERT"         play a haptic waveform (list: mxctl haptic)
+# "none" = swallow the button, do nothing.
+
+[device]
+match = "MX Master"        # part of the device name
+haptic_level = 60          # strength 0–100 (0 = off); remove the line to leave it unchanged
+
+[gesture]
+threshold = 50             # travel (mouse units) after which movement with a held button counts as a gesture
+feedback = "SUBTLE_COLLISION"   # haptic as soon as a gesture direction is recognized ("" = off)
+
+# ── Buttons ────────────────────────────────────────────────────────────
+# Name (back, forward, middle, gesture, smartshift, haptic …) or CID ("0x1a0") – see `mxctl info`.
+# Simple mapping:   press = …   (held for as long as you hold the button)
+# Gesture mapping:  tap/up/down/left/right = …   (only buttons with "gestures: yes" in `mxctl info`)
+# Buttons not listed keep their normal function.
+
+[buttons.gesture]          # gesture button: hold + move the mouse
+tap   = "super"                                                # Activities overview
+up    = "super+a"                                              # app grid
+down  = "super+v"                                              # notifications/calendar
+left  = "super+page_up"                                        # workspace left
+right = "super+page_down"                                      # workspace right
+
+# [buttons.back]
+# press = "alt+left"
+
+# ── Action ring ────────────────────────────────────────────────────────
+# Hold the button → the ring appears at the pointer; move the mouse towards an item
+# (every change gives a haptic tick), release = run it.
+# Releasing in the center = cancel. Display: GNOME extension mxctl-ring@mxmaster.local
+[ring]
+button = "haptic"          # thumb panel with haptics
+delay = 150                # ms to hold until the ring appears (movement shows it immediately)
+dead_zone = 40             # mouse travel until an item is selected
+tap = "none"               # short tap without movement (e.g. "super")
+hover_haptic = "SUBTLE_COLLISION"
+open_haptic = "WHISPER_COLLISION"
+
+[ring.look]                # appearance – changes only need a service restart
+radius = 135               # distance center → icons (px)
+item_size = 56             # icon diameter (px)
+tilt = 18                  # max. tilt of the 3D disc in degrees (negative = reversed, 0 = flat)
+perspective = 900          # viewing distance for the 3D effect (smaller = stronger)
+vector_color = "#ff3b30"   # color of the direction line
+vector_width = 3           # line width (px)
+reach = 3.0                # how far the invisible pointer reaches (in dead_zones)
+
+# Items clockwise, starting at the top (2–12).
+# icon = name of an icon from the icon theme (look them up e.g. in "Icon Library")
+[[ring.items]]
+label = "Screenshot"
+icon = "camera-photo-symbolic"
+action = "print"
+
+[[ring.items]]
+label = "Terminal"
+icon = "utilities-terminal-symbolic"
+action = { command = "ptyxis --new-window" }
+
+[[ring.items]]
+label = "Close window"
+icon = "window-close-symbolic"
+action = { key = "alt+f4", haptic = "DAMP_COLLISION" }
+
+# ── Thumb wheel (commented out = normal horizontal scrolling) ──────────
+# [thumbwheel]
+# step = 5                       # rotation per trigger (approx. 40 = one quick turn)
+# left = "volumedown"
+# right = "volumeup"
+# haptic = "WHISPER_COLLISION"   # noticeable "detent" per step
+# invert = false
+"""
+
+
+def need_device(match: str) -> Device:
+    dev = find_device(match)
+    if not dev:
+        print("Mouse asleep? Please move it briefly …", file=sys.stderr, flush=True)
+        for _ in range(10):
+            time.sleep(0.5)
+            if dev := find_device(match, quiet=True):
+                break
+    if not dev:
+        sys.exit(f"No mouse matching \"{match}\" found. Move the mouse (wakes it up) and try again.")
+    return dev
+
+
+def cmd_info(a):
+    dev = need_device(a.match)
+    major, minor = dev.ping()
+    print(f"Device:     {dev.label}")
+    print(f"Connection: {link_kind(dev.tr)} – {dev.tr.path} ({dev.tr.hid_name}), index {dev.idx:#x}, HID++ {major}.{minor}")
+    try:
+        pct, st = dev.battery()
+        print(f"Battery:    {pct} % ({st})")
+    except (Unsupported, HidppError, NoReply):
+        pass
+    if dev.has(F_HAPTIC):
+        en, lvl, four = dev.haptic_config()
+        wfs = ", ".join(WAVEFORM_NAMES.get(w, hex(w)) for w in dev.haptic_waveforms())
+        print(f"Haptics:    {'on' if en else 'off'}, level {lvl}{' (4 steps)' if four else ''}")
+        print(f"            waveforms: {wfs}")
+    print(f"Thumbwheel: {'yes' if dev.has(F_THUMBWHEEL) else 'no'}")
+    if a.features:
+        print("\nFeatures:")
+        for i, fid, ver in dev.features():
+            print(f"  [{i:2}] {fid:#06x} v{ver}  {FEATURE_NAMES.get(fid, '')}")
+    print("\nButtons:")
+    print(f"  {'CID':<7} {'Name':<16} {'divertable':<10} {'gestures':<8} current")
+    for c in dev.controls():
+        try:
+            cur = dev.get_reporting(c.cid)
+            curs = "diverted" if cur & 1 else "normal"
+        except (HidppError, NoReply):
+            curs = "?"
+        print(f"  {c.cid:#06x}  {c.name:<16} {'yes' if c.divertable else 'no':<10} "
+              f"{'yes' if c.raw_xy else 'no':<8} {curs}{'  (virtual)' if c.virtual else ''}")
+
+
+def cmd_haptic(a):
+    dev = need_device(a.match)
+    if not dev.has(F_HAPTIC):
+        sys.exit("This device has no haptics (feature 0x19B0).")
+    if a.action == "play":
+        dev.haptic_play(parse_waveform(a.value), wait=True)
+    elif a.action == "level":
+        dev.haptic_set_level(int(a.value))
+        en, lvl, _ = dev.haptic_config()
+        print(f"Haptics {'on' if en else 'off'}, level {lvl}")
+    elif a.action == "demo":
+        for w in dev.haptic_waveforms():
+            print(f"  {w:#04x}  {WAVEFORM_NAMES.get(w, '?')}", flush=True)
+            dev.haptic_play(w, wait=True)
+            time.sleep(1.2)
+    else:
+        en, lvl, four = dev.haptic_config()
+        print(f"Haptics {'on' if en else 'off'}, level {lvl}{' (4 steps)' if four else ''}")
+        print("Waveforms (mxctl haptic play NAME):")
+        for w in dev.haptic_waveforms():
+            print(f"  {w:#04x}  {WAVEFORM_NAMES.get(w, '?')}")
+
+
+def cmd_watch(a):
+    cfg = Config({"device": {"match": a.match}})
+    d = Daemon(cfg, watch=True)
+    print("Press buttons / turn the thumb wheel / hold a gesture button and move the mouse. Ctrl+C quits.\n"
+          "(Left and right click stay normal.)")
+    d.run()
+
+
+def cmd_run(a):
+    path = Path(a.config)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DEFAULT_CONFIG)
+        log.info("example config written: %s", path)
+    try:
+        cfg = Config.load(path)
+    except (ValueError, tomllib.TOMLDecodeError) as e:
+        sys.exit(f"error in {path}: {e}")
+    Daemon(cfg).run()
+
+
+def cmd_init_config(a):
+    path = Path(a.config)
+    if path.exists() and not a.force:
+        sys.exit(f"{path} already exists (--force to overwrite)")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(DEFAULT_CONFIG)
+    print(f"written: {path}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="mxctl", description=__doc__.split("\n\n")[0])
+    p.add_argument("-m", "--match", default="MX Master", help="part of the device name (default: MX Master)")
+    p.add_argument("-v", "--verbose", action="count", default=0, help="-v: log actions, -vv: HID++ packets")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("info", help="show device, battery, haptics and buttons")
+    s.add_argument("--features", action="store_true", help="list all HID++ features")
+    s.set_defaults(fn=cmd_info)
+    sub.add_parser("watch", help="show buttons/gestures/thumb wheel live").set_defaults(fn=cmd_watch)
+    s = sub.add_parser("haptic", help="show/play/configure haptics")
+    s.add_argument("action", nargs="?", choices=["play", "level", "demo"])
+    s.add_argument("value", nargs="?")
+    s.set_defaults(fn=cmd_haptic)
+    s = sub.add_parser("run", help="start the daemon")
+    s.add_argument("-c", "--config", default=str(CONFIG_PATH))
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("init-config", help="write an example config")
+    s.add_argument("-c", "--config", default=str(CONFIG_PATH))
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init_config)
+    a = p.parse_args()
+    if a.cmd == "haptic" and a.action in ("play", "level") and a.value is None:
+        p.error(f"haptic {a.action} needs a value")
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s %(message)s" if a.cmd == "run" else "%(message)s")
+    if a.verbose >= 1:
+        log.setLevel(logging.DEBUG)
+    pktlog.setLevel(logging.DEBUG if a.verbose >= 2 else logging.INFO)
+
+    def _term(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _term)
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        print()
+
+
+if __name__ == "__main__":
+    main()
