@@ -18,7 +18,7 @@ A small daemon that unlocks the extra features of the **Logitech MX Master 4** o
   - Choose a full circle or an arc. Positions always stay mirror-symmetric to the vertical axis
     and evenly spaced.
   - Change colors, transparency, item and icon size, shapes, labels and the 3D effect.
-- **Ring pages**: up to ten sets of items on one ring, added and removed in the editor. While the ring is open, scroll the wheel (3 notches by default) to switch
+- **Ring pages**: up to ten sets of items on one ring, added and removed in the editor. While the ring is open, scroll the wheel (2 notches by default) to switch
   pages; it wraps around. Dots on the ring show which page you are on. Outside the ring the
   wheel scrolls as usual.
 - **Ring modes**: save complete rings (layout, look and items) as modes and switch between them

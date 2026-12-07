@@ -760,9 +760,9 @@ class RingConfig:
         self.open_haptic = parse_waveform(d.get("open_haptic", "WHISPER_COLLISION"))
         lk = _typed("ring.look", d.get("look", {}), LOOK_DEFAULTS, LOOK_CHOICES)
         self.raw_look = lk
-        self.scroll_steps = max(0, int(d.get("scroll_steps", 3)))   # wheel detents per page switch, 0 = off
-        self.scroll_invert = bool(d.get("scroll_invert", False))     # default: scrolling down = next page
-        self.page_haptic = parse_waveform(d.get("page_haptic", "DAMP_STATE_CHANGE"))
+        self.scroll_steps = max(0, int(d.get("scroll_steps", 2)))   # wheel detents per page switch, 0 = off
+        self.scroll_invert = bool(d.get("scroll_invert", False))     # default: scrolling up = next page
+        self.page_haptic = parse_waveform(d.get("page_haptic", "WHISPER_COLLISION"))
         extra = d.get("pages", [])
         if not isinstance(extra, list):
             raise ValueError("[ring] pages must be a list of [[ring.pages]] tables")
@@ -1328,7 +1328,7 @@ class Daemon:
         now = time.monotonic()
         if now < r["cool"]:
             return
-        step = delta if rc.scroll_invert else -delta      # > 0 = towards the next page
+        step = -delta if rc.scroll_invert else delta      # > 0 = towards the next page
         if r["acc"] and (r["acc"] > 0) != (step > 0):
             r["acc"] = 0                                  # direction changed: start counting again
         r["acc"] += step
@@ -1533,9 +1533,9 @@ tap = "none"               # short tap without movement (e.g. "@overview")
 hover_haptic = "SUBTLE_COLLISION"
 open_haptic = "WHISPER_COLLISION"
 name = "Main"              # name of this (first) page
-scroll_steps = 3           # with extra pages: scroll wheel detents (while the ring is open) per page switch
-scroll_invert = false      # false: scrolling down = next page
-page_haptic = "DAMP_STATE_CHANGE"
+scroll_steps = 2           # with extra pages: scroll wheel detents (while the ring is open) per page switch
+scroll_invert = false      # false: scrolling up = next page
+page_haptic = "WHISPER_COLLISION"
 
 [ring.layout]              # positions are always mirror-symmetric to the vertical axis, evenly spaced
 slots = 3                  # number of positions (2–12); empty ones are allowed

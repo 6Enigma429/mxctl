@@ -42,7 +42,7 @@ mx = _load_mxctl()
 
 GENERAL = {"mode": "", "enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
            "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION",
-           "scroll_steps": 3, "scroll_invert": False, "page_haptic": "DAMP_STATE_CHANGE"}
+           "scroll_steps": 2, "scroll_invert": False, "page_haptic": "WHISPER_COLLISION"}
 ACTION_TYPES = [
     ("none", "Nothing"), ("builtin", "Built-in action"), ("key", "Key combo"), ("command", "Shell command"),
     ("script", "Script"), ("app", "Launch app"), ("open", "Open URL / file / folder"),
@@ -856,7 +856,7 @@ class Editor(Adw.ApplicationWindow):
         self.sel = 0
         self._build_pagebar()
         self.changed(rebuild=("item", "layout", "behavior"))
-        self.toast(f"{label} added – hold the ring button and scroll {st['scroll_steps'] or 3} notches "
+        self.toast(f"{label} added – hold the ring button and scroll {st['scroll_steps'] or 2} notches "
                    "to get to it")
 
     def _remove_page(self):
@@ -1341,7 +1341,7 @@ class Editor(Adw.ApplicationWindow):
         page.add(g)
         g.add(spin_row("Scroll notches per page", st["scroll_steps"], 0, 10, 1, self.gset("scroll_steps"),
                        subtitle="0 turns page switching off"))
-        g.add(combo_row("Direction", [(False, "Scroll down = next page"), (True, "Scroll up = next page")],
+        g.add(combo_row("Direction", [(False, "Scroll up = next page"), (True, "Scroll down = next page")],
                         bool(st["scroll_invert"]), self.gset("scroll_invert")))
         return page
 
