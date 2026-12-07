@@ -40,12 +40,12 @@ def _load_mxctl():
 
 mx = _load_mxctl()
 
-GENERAL = {"enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
+GENERAL = {"mode": "", "enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
            "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION"}
 ACTION_TYPES = [
     ("none", "Nothing"), ("builtin", "Built-in action"), ("key", "Key combo"), ("command", "Shell command"),
     ("script", "Script"), ("app", "Launch app"), ("open", "Open URL / file / folder"),
-    ("button", "Mouse button"), ("custom", "Custom (from ring.toml)"),
+    ("button", "Mouse button"), ("mode", "Switch ring mode"), ("custom", "Custom (from ring.toml)"),
 ]
 RING_BUTTONS = ["haptic", "gesture", "back", "forward", "middle", "smartshift"]
 HAPTICS = [("", "None")] + [(n, n.replace("_", " ").title()) for n in mx.WAVEFORMS]
@@ -58,6 +58,33 @@ SCRIPT_TEMPLATE = """#!/bin/sh
 #   loginctl lock-session                     lock the screen
 notify-send "mxctl" "{name} ran"
 """
+
+
+# style presets: (layout overrides, look overrides); items are kept
+PRESETS = {
+    "Classic": ({"shape": "circle", "start": "top"}, {}),
+    "Midnight": ({"shape": "circle", "start": "top"}, {
+        "disc_color": "#000000", "disc_opacity": 0.25, "item_color": "#000000", "item_opacity": 0.95,
+        "icon_color": "#ffffff", "link": "all", "link_color": "#77767b", "link_opacity": 1.0, "fill_opacity": 0.0,
+        "vector_color": "#a51d2d", "vector_width": 1.5, "dead_zone_color": "#5e5c64", "dead_zone_opacity": 1.0,
+        "dead_zone_fill_opacity": 0.14, "selected_scale": 1.2}),
+    "Glass": ({"shape": "circle", "start": "top"}, {
+        "disc_color": "#ffffff", "disc_opacity": 0.12, "item_color": "#ffffff", "item_opacity": 0.2,
+        "icon_color": "#ffffff", "link": "polygon", "link_color": "#ffffff", "link_opacity": 0.5,
+        "fill_opacity": 0.08, "vector_color": "#ffffff", "dead_zone_style": "solid", "dead_zone_opacity": 0.35,
+        "item_shape": "rounded"}),
+    "Neon": ({"shape": "circle", "start": "top"}, {
+        "disc_color": "#0b0b14", "disc_opacity": 0.75, "item_color": "#12121f", "item_opacity": 0.95,
+        "icon_color": "#00e5ff", "selected_color": "#ff2fb0", "selected_icon_color": "#ffffff",
+        "link": "all", "link_color": "#00e5ff", "link_opacity": 0.45, "fill_opacity": 0.05,
+        "vector_color": "#ff2fb0", "dead_zone_style": "dotted", "dead_zone_color": "#00e5ff",
+        "dead_zone_opacity": 0.8, "dead_zone_width": 2.0}),
+    "Minimal": ({"shape": "circle", "start": "top"}, {
+        "disc": False, "item_opacity": 0.85, "link": "circle", "link_opacity": 0.25, "link_width": 1.5,
+        "dead_zone_marker": False, "tilt": 10.0, "labels": "below", "selected_scale": 1.1}),
+    "Arc": ({"shape": "arc", "start": "top", "spread": 180}, {
+        "link": "circle", "labels": "below", "empty_slots": False}),
+}
 
 
 # ───────────────────────────── state ↔ TOML ─────────────────────────────
@@ -135,7 +162,7 @@ def action_parts(a):
         return "none", "", h
     if len(d) == 1:
         k, v = next(iter(d.items()))
-        if k in ("builtin", "key", "command", "script", "app", "open", "button"):
+        if k in ("builtin", "key", "command", "script", "app", "open", "button", "mode"):
             return k, str(v), h
     return "custom", a, ""
 
@@ -282,6 +309,121 @@ def pill_text(cr, text, x, y, size, bold=True, bg=0.55):
     cr.show_text(text)
 
 
+def draw_ring(cr, st, s, cx, cy, pts, angles, sel, sel_rgb, drag_from=None, drag_pos=None, drop_target=None):
+    """Draw disc, center marker, connection, direction line and item shapes (no icons/labels) with cairo."""
+    lk, lay, slots = st["look"], st["layout"], st["slots"]
+    R, item = lk["radius"] * s, lk["item_size"] * s
+    n = len(slots)
+    if lk["disc"]:
+        cr.arc(cx, cy, R + item / 2 + 16 * s, 0, 2 * math.pi)
+        cr.set_source_rgba(*hex_rgb(lk["disc_color"]), lk["disc_opacity"])
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.10)
+        cr.set_line_width(1)
+        cr.stroke()
+    if lk["dead_zone_marker"]:
+        dzc = hex_rgb(lk["dead_zone_color"])
+        lw = max(0.5, lk["dead_zone_width"] * s)
+        cr.arc(cx, cy, R / max(1.2, lk["reach"]), 0, 2 * math.pi)
+        cr.set_source_rgba(*dzc, lk["dead_zone_fill_opacity"])
+        cr.fill_preserve()
+        cr.set_dash({"dashed": [lw * 4, lw * 4], "dotted": [0.01, lw * 3]}.get(lk["dead_zone_style"], []))
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_source_rgba(*dzc, lk["dead_zone_opacity"])
+        cr.set_line_width(lw)
+        cr.stroke()
+        cr.set_dash([])
+
+    shown = [i for i in range(n) if slots[i] or lk["empty_slots"]]
+    closed = lay["shape"] == "circle"
+    if lk["link"] != "none" and len(shown) >= 2:
+        if lk["link"] in ("polygon", "all"):
+            for k, i in enumerate(shown):
+                (cr.line_to if k else cr.move_to)(*pts[i])
+            if closed and len(shown) >= 3:
+                cr.close_path()
+                cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["fill_opacity"])
+                cr.fill_preserve()
+            if lk["link"] == "all":
+                for a in range(len(shown)):
+                    for b in range(a + 2, len(shown)):
+                        cr.move_to(*pts[shown[a]])
+                        cr.line_to(*pts[shown[b]])
+        elif closed:
+            cr.arc(cx, cy, R, 0, 2 * math.pi)
+        else:
+            a0 = math.radians(angles[shown[0]])
+            acc = a0
+            for k in range(1, len(shown)):
+                acc += math.radians((angles[shown[k]] - angles[shown[k - 1]]) % 360)
+            cr.arc(cx, cy, R, a0 - math.pi / 2, acc - math.pi / 2)
+        cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["link_opacity"])
+        cr.set_line_width(max(0.5, lk["link_width"] * s))
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.stroke()
+
+    # direction line towards the position being edited
+    if sel is not None and sel < n and slots[sel]:
+        vx, vy = pts[sel][0] - cx, pts[sel][1] - cy
+        vw = lk["vector_width"] * s
+        cr.set_source_rgb(*hex_rgb(lk["vector_color"]))
+        cr.set_line_width(vw)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.move_to(cx, cy)
+        cr.line_to(cx + vx * 0.8, cy + vy * 0.8)
+        cr.stroke()
+        for (px_, py_), r in (((cx, cy), vw * 1.3), ((cx + vx * 0.8, cy + vy * 0.8), vw * 1.6)):
+            cr.arc(px_, py_, r, 0, 2 * math.pi)
+            cr.fill()
+
+    for i, (x, y) in enumerate(pts):
+        it = slots[i]
+        if not it:
+            e = max(8, item * 0.3)
+            if lk["empty_slots"]:
+                shape_path(cr, x, y, e, lk["item_shape"])
+                cr.set_source_rgba(1, 1, 1, 0.05)
+                cr.fill_preserve()
+                cr.set_dash([3, 3])
+                cr.set_source_rgba(1, 1, 1, 0.4)
+                cr.set_line_width(1)
+                cr.stroke()
+                cr.set_dash([])
+            if i == sel:
+                shape_path(cr, x, y, item, lk["item_shape"])
+                cr.set_dash([5, 4])
+                cr.set_source_rgb(*sel_rgb)
+                cr.set_line_width(2)
+                cr.stroke()
+                cr.set_dash([])
+            continue
+        d = item * (lk["selected_scale"] if i == sel else 1)
+        shape_path(cr, x, y, d, lk["item_shape"])
+        if i == sel:
+            cr.set_source_rgb(*sel_rgb)
+        else:
+            cr.set_source_rgba(*hex_rgb(lk["item_color"]), lk["item_opacity"])
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.55 if i == sel else 0.08)
+        cr.set_line_width(2)
+        cr.stroke()
+        if drag_pos and i == drag_from:
+            shape_path(cr, x, y, d, lk["item_shape"])
+            cr.set_source_rgba(0, 0, 0, 0.45)
+            cr.fill()
+    if drag_pos and drag_from is not None:
+        tgt = drop_target
+        if tgt is not None and tgt != drag_from:
+            shape_path(cr, *pts[tgt], item * 1.25, lk["item_shape"])
+            cr.set_source_rgb(*sel_rgb)
+            cr.set_line_width(3)
+            cr.stroke()
+        shape_path(cr, *drag_pos, item, lk["item_shape"])
+        cr.set_source_rgba(*hex_rgb(lk["item_color"]), 0.9)
+        cr.fill()
+
+
 # ───────────────────────────── preview ─────────────────────────────
 class RingPreview(Gtk.Widget):
     def __init__(self, ed: "Editor"):
@@ -375,114 +517,8 @@ class RingPreview(Gtk.Widget):
 
         snap.push_opacity(lk["opacity"])
         cr = snap.append_cairo(rect)
-        if lk["disc"]:
-            cr.arc(cx, cy, R + item / 2 + 16 * s, 0, 2 * math.pi)
-            cr.set_source_rgba(*hex_rgb(lk["disc_color"]), lk["disc_opacity"])
-            cr.fill_preserve()
-            cr.set_source_rgba(1, 1, 1, 0.10)
-            cr.set_line_width(1)
-            cr.stroke()
-        if lk["dead_zone_marker"]:
-            dzc = hex_rgb(lk["dead_zone_color"])
-            lw = max(0.5, lk["dead_zone_width"] * s)
-            cr.arc(cx, cy, R / max(1.2, lk["reach"]), 0, 2 * math.pi)
-            cr.set_source_rgba(*dzc, lk["dead_zone_fill_opacity"])
-            cr.fill_preserve()
-            cr.set_dash({"dashed": [lw * 4, lw * 4], "dotted": [0.01, lw * 3]}.get(lk["dead_zone_style"], []))
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.set_source_rgba(*dzc, lk["dead_zone_opacity"])
-            cr.set_line_width(lw)
-            cr.stroke()
-            cr.set_dash([])
-
-        shown = [i for i in range(n) if slots[i] or lk["empty_slots"]]
-        closed = lay["shape"] == "circle"
-        if lk["link"] != "none" and len(shown) >= 2:
-            if lk["link"] in ("polygon", "all"):
-                for k, i in enumerate(shown):
-                    (cr.line_to if k else cr.move_to)(*pts[i])
-                if closed and len(shown) >= 3:
-                    cr.close_path()
-                    cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["fill_opacity"])
-                    cr.fill_preserve()
-                if lk["link"] == "all":
-                    for a in range(len(shown)):
-                        for b in range(a + 2, len(shown)):
-                            cr.move_to(*pts[shown[a]])
-                            cr.line_to(*pts[shown[b]])
-            elif closed:
-                cr.arc(cx, cy, R, 0, 2 * math.pi)
-            else:
-                a0 = math.radians(angles[shown[0]])
-                acc = a0
-                for k in range(1, len(shown)):
-                    acc += math.radians((angles[shown[k]] - angles[shown[k - 1]]) % 360)
-                cr.arc(cx, cy, R, a0 - math.pi / 2, acc - math.pi / 2)
-            cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["link_opacity"])
-            cr.set_line_width(max(0.5, lk["link_width"] * s))
-            cr.set_line_join(cairo.LINE_JOIN_ROUND)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.stroke()
-
-        # direction line towards the position being edited
-        if sel is not None and sel < n and slots[sel]:
-            vx, vy = pts[sel][0] - cx, pts[sel][1] - cy
-            vw = lk["vector_width"] * s
-            cr.set_source_rgb(*hex_rgb(lk["vector_color"]))
-            cr.set_line_width(vw)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            cr.move_to(cx, cy)
-            cr.line_to(cx + vx * 0.8, cy + vy * 0.8)
-            cr.stroke()
-            for (px_, py_), r in (((cx, cy), vw * 1.3), ((cx + vx * 0.8, cy + vy * 0.8), vw * 1.6)):
-                cr.arc(px_, py_, r, 0, 2 * math.pi)
-                cr.fill()
-
-        for i, (x, y) in enumerate(pts):
-            it = slots[i]
-            if not it:
-                e = max(8, item * 0.3)
-                if lk["empty_slots"]:
-                    shape_path(cr, x, y, e, lk["item_shape"])
-                    cr.set_source_rgba(1, 1, 1, 0.05)
-                    cr.fill_preserve()
-                    cr.set_dash([3, 3])
-                    cr.set_source_rgba(1, 1, 1, 0.4)
-                    cr.set_line_width(1)
-                    cr.stroke()
-                    cr.set_dash([])
-                if i == sel:
-                    shape_path(cr, x, y, item, lk["item_shape"])
-                    cr.set_dash([5, 4])
-                    cr.set_source_rgb(*sel_rgb)
-                    cr.set_line_width(2)
-                    cr.stroke()
-                    cr.set_dash([])
-                continue
-            d = item * (lk["selected_scale"] if i == sel else 1)
-            shape_path(cr, x, y, d, lk["item_shape"])
-            if i == sel:
-                cr.set_source_rgb(*sel_rgb)
-            else:
-                cr.set_source_rgba(*hex_rgb(lk["item_color"]), lk["item_opacity"])
-            cr.fill_preserve()
-            cr.set_source_rgba(1, 1, 1, 0.55 if i == sel else 0.08)
-            cr.set_line_width(2)
-            cr.stroke()
-            if self.drag_pos and i == self.drag_from:
-                shape_path(cr, x, y, d, lk["item_shape"])
-                cr.set_source_rgba(0, 0, 0, 0.45)
-                cr.fill()
-        if self.drag_pos and self.drag_from is not None:
-            tgt = self.slot_at(*self.drag_pos)
-            if tgt is not None and tgt != self.drag_from:
-                shape_path(cr, *pts[tgt], item * 1.25, lk["item_shape"])
-                cr.set_source_rgb(*sel_rgb)
-                cr.set_line_width(3)
-                cr.stroke()
-            shape_path(cr, *self.drag_pos, item, lk["item_shape"])
-            cr.set_source_rgba(*hex_rgb(lk["item_color"]), 0.9)
-            cr.fill()
+        draw_ring(cr, st, s, cx, cy, pts, angles, sel, sel_rgb, self.drag_from, self.drag_pos,
+                  self.slot_at(*self.drag_pos) if self.drag_pos else None)
         del cr
 
         # icons
@@ -586,6 +622,19 @@ class Editor(Adw.ApplicationWindow):
         prev = Gtk.Button(icon_name="view-reveal-symbolic", tooltip_text="Show the ring on screen for a moment")
         prev.connect("clicked", lambda *_: self.preview_on_screen())
         header.pack_start(prev)
+        self.modes_btn = Gtk.MenuButton(child=Adw.ButtonContent(icon_name="view-list-bullet-symbolic",
+                                                                label="Modes"),
+                                        tooltip_text="Saved ring modes and style presets")
+        header.pack_start(self.modes_btn)
+        for name, fn in (("load-mode", self._load_mode), ("delete-mode", self._delete_mode),
+                         ("preset", self._apply_preset)):
+            act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            act.connect("activate", lambda _a, prm, f=fn: f(prm.get_string()))
+            self.add_action(act)
+        act = Gio.SimpleAction.new("save-mode", None)
+        act.connect("activate", lambda *_: self._save_mode_dialog())
+        self.add_action(act)
+        self._update_modes_menu()
         self.apply_btn = Gtk.Button(label="Save & apply", css_classes=["suggested-action"])
         self.apply_btn.connect("clicked", lambda *_: self.apply())
         menu = Gio.Menu()
@@ -669,7 +718,8 @@ class Editor(Adw.ApplicationWindow):
 
     def changed(self, rebuild=(), dirty=True):
         self.dirty = bool(dirty)
-        self.set_title(("• " if self.dirty else "") + "MX Master Ring")
+        mode = self.state.get("mode") or ""
+        self.set_title(("• " if self.dirty else "") + "MX Master Ring" + (f" — {mode}" if mode else ""))
         if rebuild:
             self.rebuild(*rebuild)
         self.preview.queue_draw()
@@ -695,7 +745,7 @@ class Editor(Adw.ApplicationWindow):
         self.preview.queue_draw()
 
     def toast(self, msg):
-        self.toasts.add_toast(Adw.Toast(title=msg, timeout=3))
+        self.toasts.add_toast(Adw.Toast(title=msg, timeout=3, use_markup=False))
 
     def setter(self, section, key):
         default = {"layout": mx.LAYOUT_DEFAULTS, "look": mx.LOOK_DEFAULTS}[section][key]
@@ -856,6 +906,12 @@ class Editor(Adw.ApplicationWindow):
                 self._set_app(it, opts[0][0], h, rebuild=False)
                 v = opts[0][0]
             grp.add(combo_row("App", opts, v, lambda nv: self._set_app(it, nv, h), search=True))
+        elif t == "mode":
+            opts = [("next", "Next mode"), ("previous", "Previous mode")] + [(m, m) for m in mx.list_modes()]
+            if v and v not in [o[0] for o in opts]:
+                opts.append((v, f"{v} (missing)"))
+            grp.add(combo_row("Mode", opts, v, lambda nv: self._set_action(it, t, nv, h),
+                              subtitle="Saved modes: menu “Modes” in the header bar"))
         elif t == "custom":
             grp.add(Adw.ActionRow(title="Custom action", subtitle=tval(v), subtitle_selectable=True))
             grp.add(Adw.ActionRow(subtitle="Combines several things – change it in ring.toml or pick another type.",
@@ -885,7 +941,8 @@ class Editor(Adw.ApplicationWindow):
             self.changed()
 
     def _set_type(self, it, nt, h):
-        default = {"builtin": "lock", "button": "middle", "script": (list_scripts() or [""])[0]}.get(nt, "")
+        default = {"builtin": "lock", "button": "middle", "script": (list_scripts() or [""])[0],
+                   "mode": "next"}.get(nt, "")
         if nt == "builtin":
             self._set_builtin(it, default, h)
             return
@@ -1132,6 +1189,110 @@ class Editor(Adw.ApplicationWindow):
         g.add(combo_row("When the selection changes", HAPTICS, st["hover_haptic"] or "", self.gset("hover_haptic")))
         return page
 
+
+    # -- modes & presets --
+    def _update_modes_menu(self):
+        menu = Gio.Menu()
+        own = Gio.Menu()
+        modes = mx.list_modes()
+        for m in modes:
+            it = Gio.MenuItem.new(("● " if m == self.state.get("mode") else "") + m, None)
+            it.set_action_and_target_value("win.load-mode", GLib.Variant.new_string(m))
+            own.append_item(it)
+        menu.append_section("Your modes" if modes else "No saved modes yet", own)
+        tools = Gio.Menu()
+        tools.append("Save current ring as mode…", "win.save-mode")
+        if modes:
+            dm = Gio.Menu()
+            for m in modes:
+                it = Gio.MenuItem.new(m, None)
+                it.set_action_and_target_value("win.delete-mode", GLib.Variant.new_string(m))
+                dm.append_item(it)
+            tools.append_submenu("Delete mode", dm)
+        menu.append_section(None, tools)
+        pre = Gio.Menu()
+        for name in PRESETS:
+            it = Gio.MenuItem.new(name, None)
+            it.set_action_and_target_value("win.preset", GLib.Variant.new_string(name))
+            pre.append_item(it)
+        menu.append_section("Style presets (keeps your items)", pre)
+        self.modes_btn.set_menu_model(menu)
+
+    def _load_mode(self, name):
+        try:
+            raw = tomllib.loads(mx.mode_path(name).read_text()).get("ring", {})
+            st = state_from_raw(raw)
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
+            self.toast(f"Mode “{name}” could not be loaded: {e}")
+            return
+        st["mode"] = name
+        self._reset(st, f"Mode “{name}” loaded – Save & apply to use it", dirty=True)
+        self._update_modes_menu()
+
+    def _save_mode_dialog(self):
+        dlg = Adw.AlertDialog(heading="Save as mode",
+                              body="Saves the whole ring – layout, look and items. Switch modes from this "
+                                   "menu, with `mxctl mode NAME`, or with a ring item of type “Switch ring mode”.")
+        ent = Gtk.Entry(text=self.state.get("mode") or "", placeholder_text="e.g. Work, Gaming, Media",
+                        activates_default=True)
+        dlg.set_extra_child(ent)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("save", "Save")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+
+        def resp(_d, r):
+            name = re.sub(r"[/\\\0]", "-", ent.get_text().strip())
+            if r != "save" or not name or name.startswith("."):
+                return
+            if self.validate():
+                self.toast("Fix the problem shown at the top first")
+                return
+            existed = mx.mode_path(name).exists()
+            mx.MODES_DIR.mkdir(parents=True, exist_ok=True)
+            self.state["mode"] = name
+            mx.mode_path(name).write_text(dump_ring(self.state))
+            self.changed(dirty=True)
+            self._update_modes_menu()
+            self.toast(f"Mode “{name}” {'updated' if existed else 'saved'} – Save & apply to make it active")
+        dlg.connect("response", resp)
+        dlg.present(self)
+
+    def _delete_mode(self, name):
+        dlg = Adw.AlertDialog(heading=f"Delete mode “{name}”?", body="The active ring is not changed.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def resp(_d, r):
+            if r == "delete":
+                mx.mode_path(name).unlink(missing_ok=True)
+                if self.state.get("mode") == name:
+                    self.state["mode"] = ""
+                    self.changed(dirty=True)
+                self._update_modes_menu()
+                self.toast(f"Mode “{name}” deleted")
+        dlg.connect("response", resp)
+        dlg.present(self)
+
+    def _apply_preset(self, name):
+        layout, look = PRESETS[name]
+        self.state["look"] = {**mx.LOOK_DEFAULTS, **{k: v for k, v in self.state["look"].items()
+                                                     if k in ("radius", "item_size", "icon_size", "tilt",
+                                                              "perspective", "reach")}, **look}
+        filled = sum(1 for x in self.state["slots"] if x)
+        lay = dict(layout)
+        if lay.get("slots", 0) < filled:
+            lay.pop("slots", None)
+        self.state["layout"].update(lay)
+        n = self.state["layout"]["slots"]
+        if n != len(self.state["slots"]):
+            items = [x for x in self.state["slots"] if x]
+            self.state["slots"] = items + [None] * (n - len(items))
+        self.rebuild()
+        self.changed()
+        self.toast(f"Style “{name}” applied – Save & apply to use it")
+
     # -- preview / apply --
     def preview_on_screen(self):
         try:
@@ -1219,6 +1380,72 @@ class Editor(Adw.ApplicationWindow):
         return True
 
 
+ADW_ACCENTS = {"blue": "#3584e4", "teal": "#2190a4", "green": "#3a944a", "yellow": "#c88800", "orange": "#ed5b00",
+               "red": "#e62d42", "pink": "#d56199", "purple": "#9141ac", "slate": "#6f8396"}
+
+
+def system_accent() -> str:
+    try:
+        name = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "accent-color"],
+                              capture_output=True, text=True).stdout.strip().strip("'")
+    except OSError:
+        name = ""
+    return ADW_ACCENTS.get(name, ADW_ACCENTS["blue"])
+
+
+def render_cover(st: dict, path: str, sel: int | None = None, W=1280, H=640):
+    """Project cover image: the ring as configured, without icons or labels, plus a title."""
+    lk, lay = st["look"], st["layout"]
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    cr = cairo.Context(surf)
+    g = cairo.LinearGradient(0, 0, W, H)
+    g.add_color_stop_rgb(0, 0.05, 0.05, 0.07)
+    g.add_color_stop_rgb(1, 0.11, 0.09, 0.13)
+    cr.set_source(g)
+    cr.paint()
+    accent = hex_rgb(system_accent())
+    extent = 2 * lk["radius"] + lk["item_size"] * lk["selected_scale"] + 48
+    s = min(1.2, (H - 40) / extent)
+    cx, cy = W * 0.31, H / 2
+    glow = cairo.RadialGradient(cx, cy, 0, cx, cy, extent * s * 0.7)
+    glow.add_color_stop_rgba(0, *accent, 0.16)
+    glow.add_color_stop_rgba(1, *accent, 0)
+    cr.set_source(glow)
+    cr.paint()
+    angles, _ = mx.ring_angles(lay["slots"], lay["shape"], lay["start"], lay["spread"])
+    R = lk["radius"] * s
+    pts = [(cx + R * math.sin(math.radians(a)), cy - R * math.cos(math.radians(a))) for a in angles]
+    if sel is None:
+        sel = next((i for i, x in enumerate(st["slots"]) if x and 30 <= angles[i] <= 90), None)
+    sel_rgb = accent if lk["selected_color"] == "accent" else hex_rgb(lk["selected_color"])
+    cr.push_group()
+    draw_ring(cr, st, s, cx, cy, pts, angles, sel, sel_rgb)
+    cr.pop_group_to_source()
+    cr.paint_with_alpha(lk["opacity"])
+
+    x = W * 0.62
+    cr.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(84)
+    cr.set_source_rgb(1, 1, 1)
+    cr.move_to(x, H / 2 - 30)
+    cr.show_text("mxctl")
+    cr.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(28)
+    cr.set_source_rgba(1, 1, 1, 0.75)
+    cr.move_to(x, H / 2 + 22)
+    cr.show_text("MX Master 4 on Linux")
+    cr.set_font_size(21)
+    cr.set_source_rgb(*accent)
+    cr.move_to(x, H / 2 + 70)
+    cr.show_text("buttons · gestures · haptics · action ring")
+    surf.write_to_png(path)
+
+
+def load_ring_state(path: Path) -> dict:
+    raw = tomllib.loads(path.read_text()).get("ring") if path.exists() else None
+    return state_from_raw(raw or tomllib.loads(mx.DEFAULT_RING)["ring"])
+
+
 def screenshot(win, path, pages):
     """Development helper: render each page of the window into PNG files and quit."""
     def render(name, idx):
@@ -1247,7 +1474,12 @@ def main():
     ap.add_argument("-c", "--config", default=str(mx.CONFIG_PATH), help="path of config.toml")
     ap.add_argument("--screenshot", metavar="PREFIX", help=argparse.SUPPRESS)
     ap.add_argument("--select", type=int, default=0, help=argparse.SUPPRESS)
+    ap.add_argument("--cover", metavar="PNG", help="render the current ring (without icons) as a cover image")
     a = ap.parse_args()
+    if a.cover:
+        render_cover(load_ring_state(Path(a.config).expanduser().parent / "ring.toml"), a.cover)
+        print(f"written: {a.cover}")
+        return 0
     app = Adw.Application(application_id="local.mxmaster.RingEditor", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     def activate(app_):

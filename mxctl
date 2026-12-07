@@ -9,6 +9,7 @@ and generates key presses / mouse clicks via /dev/uinput. No dependencies beside
   mxctl haptic [play X|level N|demo]
   mxctl run [-c CONFIG]         daemon: apply the mapping from the config file
   mxctl edit                    graphical editor for the action ring
+  mxctl mode [NAME|next]        list saved ring modes / switch to one
   mxctl init-config             write an example config
 """
 from __future__ import annotations
@@ -436,6 +437,38 @@ class UInput:
 # ───────────────────────────── actions / config ───────────────────────────────────
 SCRIPTS_DIR = CONFIG_PATH.parent / "scripts"
 RING_PATH = CONFIG_PATH.parent / "ring.toml"
+MODES_DIR = CONFIG_PATH.parent / "modes"
+
+
+def list_modes() -> list[str]:
+    """Saved ring modes (~/.config/mxmaster/modes/NAME.toml), alphabetically."""
+    if not MODES_DIR.is_dir():
+        return []
+    return sorted((p.stem for p in MODES_DIR.glob("*.toml")), key=str.lower)
+
+
+def mode_path(name: str) -> Path:
+    return MODES_DIR / f"{Path(name).name}.toml"
+
+
+def current_mode(ring_path: Path = None) -> str:
+    try:
+        with open(ring_path or RING_PATH, "rb") as f:
+            return str(tomllib.load(f).get("ring", {}).get("mode", ""))
+    except (OSError, tomllib.TOMLDecodeError):
+        return ""
+
+
+def resolve_mode(name: str, ring_path: Path = None) -> str | None:
+    """Mode name, or "next"/"previous" relative to the active mode."""
+    modes = list_modes()
+    if not modes:
+        return None
+    if name in ("next", "previous"):
+        cur = current_mode(ring_path)
+        i = modes.index(cur) if cur in modes else -1
+        return modes[(i + (1 if name == "next" else -1)) % len(modes)] if i >= 0 or name == "next" else modes[-1]
+    return name if name in modes else None
 
 
 def _gtoggle(schema: str, key: str, a: str, b: str) -> str:
@@ -478,8 +511,11 @@ BUILTINS = {
         "org.gnome.desktop.notifications", "show-banners", "true", "false")}),
     "files": ("Files", "folder-symbolic", {"open": "~"}),
     "settings": ("Settings", "emblem-system-symbolic", {"app": "org.gnome.Settings"}),
+    "next-mode": ("Next ring mode", "media-playlist-repeat-symbolic", {"mode": "next"}),
+    "previous-mode": ("Previous ring mode", "media-playlist-repeat-symbolic", {"mode": "previous"}),
 }
-ACTION_FIELDS = {"key", "button", "command", "script", "open", "app", "builtin", "haptic", "scroll", "hscroll"}
+ACTION_FIELDS = {"key", "button", "command", "script", "open", "app", "mode", "builtin", "haptic", "scroll",
+                 "hscroll"}
 
 
 def parse_waveform(v) -> int | None:
@@ -541,6 +577,7 @@ class Action:
         self.script = spec.get("script") or None
         self.open = spec.get("open") or None
         self.app = spec.get("app") or None
+        self.mode = spec.get("mode") or None
         self.haptic = parse_waveform(spec.get("haptic"))
         self.scroll = int(spec.get("scroll", 0))
         self.hscroll = int(spec.get("hscroll", 0))
@@ -573,6 +610,8 @@ class Action:
             target = os.path.expanduser(self.open) if not re.match(r"^\w[\w+.-]*:", self.open) else self.open
             log.info("opening: %s", target)
             spawn(["gio", "open", target])
+        if self.mode:
+            ctx.switch_mode(self.mode)
         if self.app:
             log.info("launching app: %s", self.app)
             spawn(["gtk-launch", self.app.removesuffix(".desktop")])
@@ -636,7 +675,7 @@ class RingItem:
         self.action = Action(spec.get("action", "none"))
 
 
-RING_FIELDS = {"enabled", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
+RING_FIELDS = {"enabled", "mode", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
                "items", "look", "layout"}
 LAYOUT_DEFAULTS = {"slots": 0, "shape": "circle", "start": "top", "spread": 180}
 LAYOUT_CHOICES = {"shape": ("circle", "arc"), "start": ("top", "between", "bottom")}
@@ -690,6 +729,7 @@ class RingConfig:
         if unknown:
             raise ValueError(f"[ring]: unknown fields {', '.join(sorted(unknown))}")
         self.enabled = bool(d.get("enabled", True))
+        self.mode = str(d.get("mode", ""))        # name of the saved mode this ring came from
         self.button = resolve_cid(str(d.get("button", "haptic")))
         self.delay = int(d.get("delay", 150)) / 1000
         self.dead_zone = int(d.get("dead_zone", 40))
@@ -888,15 +928,44 @@ class Daemon:
             self._make_uinput()
 
     def _make_uinput(self):
+        """Create the virtual keyboard/pointer if some action needs them (again after a mode switch)."""
         acts = self.cfg.all_actions()
         try:
-            if any(a.needs_kbd for a in acts):
+            if not self.kbd and any(a.needs_kbd for a in acts):
                 self.kbd = UInput("mxctl virtual keyboard", range(1, 256))
-            if any(a.needs_ptr for a in acts):
+            if not self.ptr and any(a.needs_ptr for a in acts):
                 self.ptr = UInput("mxctl virtual pointer", range(0x110, 0x118),
                                   (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES))
         except OSError as e:
             log.error("/dev/uinput not usable (%s) – key/click actions disabled. udev rule installed?", e)
+
+    # -- ring modes --
+    def switch_mode(self, name: str):
+        """Make a saved mode the active ring (copied to ring.toml) without restarting."""
+        target = resolve_mode(name)
+        if not target:
+            log.warning("ring mode %r not found (saved modes: %s)", name, ", ".join(list_modes()) or "none")
+            return
+        try:
+            text = mode_path(target).read_text()
+            rc = RingConfig(tomllib.loads(text).get("ring", {}))
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as e:
+            log.warning("ring mode %r is broken: %s", target, e)
+            return
+        if rc.button in self.cfg.buttons:
+            log.warning("ring mode %r uses a button that is mapped under [buttons]", target)
+            return
+        old = self.cfg.ring
+        self.cfg.ring = rc if rc.enabled else None
+        RING_PATH.write_text(text)
+        self._make_uinput()
+        if self.cfg.ring and not self.ring_ui:
+            self.ring_ui = RingClient()
+        if self.dev and (old is None or self.cfg.ring is None or old.button != rc.button):
+            self.restore()
+            self.apply()
+        log.info("ring mode: %s", target)
+        spawn(["notify-send", "--app-name=mxctl", "--expire-time=1500", "-i", "input-mouse", f"Ring mode: {target}"])
 
     # -- connection --
     def try_connect(self):
@@ -1264,6 +1333,7 @@ DEFAULT_CONFIG = """\
 #   script  = "backup.sh"           run a script from ~/.config/mxmaster/scripts/ (or an absolute path)
 #   app     = "org.gnome.Nautilus"  launch an installed app (desktop file id)
 #   open    = "https://…" / "~/Downloads"   open a URL, file or folder with its default app
+#   mode    = "Work"                switch the action ring to a saved mode ("next"/"previous" cycle)
 #   builtin = "lock"                built-in action (see below), same as writing "@lock"
 #   scroll  = 3 / hscroll = -3      scroll (in detents)
 #   haptic  = "HAPPY_ALERT"         play a haptic waveform (list: mxctl haptic)
@@ -1272,7 +1342,7 @@ DEFAULT_CONFIG = """\
 # Built-in actions ("@name"): lock suspend logout power-off reboot screenshot screenshot-window
 #   screencast overview app-grid notifications workspace-left workspace-right switch-window
 #   close-window minimize maximize volume-up volume-down mute mic-mute play-pause next previous
-#   dark-mode night-light do-not-disturb files settings
+#   dark-mode night-light do-not-disturb files settings next-mode previous-mode
 
 [device]
 match = "MX Master"        # part of the device name
@@ -1515,6 +1585,27 @@ def cmd_init_config(a):
         print(f"written: {p}")
 
 
+def cmd_mode(a):
+    modes = list_modes()
+    if not a.name:
+        cur = current_mode()
+        if not modes:
+            print(f"no saved modes yet – save some in the editor (mxctl edit); folder: {MODES_DIR}")
+        for m in modes:
+            print(("* " if m == cur else "  ") + m)
+        return
+    target = resolve_mode(a.name)
+    if not target:
+        sys.exit(f"unknown mode {a.name!r} – saved modes: {', '.join(modes) or 'none'}")
+    try:
+        RingConfig(tomllib.loads(mode_path(target).read_text()).get("ring", {}))
+    except (ValueError, tomllib.TOMLDecodeError) as e:
+        sys.exit(f"mode {target!r} is broken: {e}")
+    RING_PATH.write_text(mode_path(target).read_text())
+    r = subprocess.run(["systemctl", "--user", "try-restart", "mxmaster"], capture_output=True)
+    print(f"ring mode: {target}" + ("" if r.returncode == 0 else " (service not restarted)"))
+
+
 def cmd_edit(a):
     editor = Path(__file__).resolve().parent / "mxctl-editor"
     os.execv(sys.executable, [sys.executable, str(editor), *(["-c", a.config] if a.config else [])])
@@ -1536,6 +1627,9 @@ def main():
     s = sub.add_parser("run", help="start the daemon")
     s.add_argument("-c", "--config", default=str(CONFIG_PATH))
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("mode", help="list ring modes, or switch to one (NAME, next, previous)")
+    s.add_argument("name", nargs="?")
+    s.set_defaults(fn=cmd_mode)
     s = sub.add_parser("edit", help="open the graphical ring editor")
     s.add_argument("-c", "--config", default=None)
     s.set_defaults(fn=cmd_edit)

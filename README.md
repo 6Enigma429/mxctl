@@ -1,5 +1,7 @@
 # mxctl – Logitech MX Master 4 on Linux
 
+![mxctl action ring](docs/cover.png)
+
 A small daemon that unlocks the extra features of the **Logitech MX Master 4** on Linux:
 
 - **Remap the extra buttons** (gesture button, haptic thumb panel, back/forward, …) to key combos,
@@ -16,6 +18,9 @@ A small daemon that unlocks the extra features of the **Logitech MX Master 4** o
   - Choose a full circle or an arc. Positions always stay mirror-symmetric to the vertical axis
     and evenly spaced.
   - Change colors, transparency, item and icon size, shapes, labels and the 3D effect.
+- **Ring modes**: save complete rings (layout, look and items) as modes and switch between them
+  in the editor, with `mxctl mode NAME`, or straight from the ring (`@next-mode`). Style presets
+  (Classic, Midnight, Glass, Neon, Minimal, Arc) restyle the ring and keep your items.
 - **Actions** for buttons and ring items:
   - key combos, mouse buttons and shell commands
   - **your own scripts** from `~/.config/mxmaster/scripts/`
@@ -59,6 +64,7 @@ mxctl haptic level 60            set the strength (0 = off)
 mxctl haptic demo                play all of them
 mxctl run [-c CONFIG]            run the daemon (normally done by the systemd service)
 mxctl edit                       open the graphical ring editor ("MX Master Ring" in the app menu)
+mxctl mode [NAME|next|previous]  list saved ring modes, or switch to one
 mxctl init-config [--force]      write the example config
 ```
 
@@ -73,6 +79,7 @@ Everything lives in `~/.config/mxmaster/` and is created on first start:
 | `config.toml` | Device, buttons, gestures and thumb wheel. Has comments that explain every option. |
 | `ring.toml` | The action ring. Easiest to change with `mxctl edit`, which also restarts the service. |
 | `scripts/` | Your own scripts, selectable as actions. |
+| `modes/` | Saved ring modes (same format as `ring.toml`). |
 
 After editing a file by hand, run `systemctl --user restart mxmaster`.
 
@@ -106,8 +113,8 @@ An action can be any of the following:
 | Form | Example |
 |---|---|
 | Key combo | `"ctrl+shift+t"` |
-| Built-in action | `"@lock"`, `"@dark-mode"`, `"@play-pause"` |
-| Table with fields | `{ key = …, button = …, command = …, script = …, app = …, open = …, haptic = …, scroll = … }` |
+| Built-in action | `"@lock"`, `"@dark-mode"`, `"@play-pause"`, `"@next-mode"` |
+| Table with fields | `{ key = …, button = …, command = …, script = …, app = …, open = …, mode = …, haptic = …, scroll = … }` |
 
 `mxctl edit` and the comments in `config.toml` list all built-in actions.
 
