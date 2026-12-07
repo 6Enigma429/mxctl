@@ -8,6 +8,7 @@ and generates key presses / mouse clicks via /dev/uinput. No dependencies beside
   mxctl watch                   show all divertable buttons + thumb wheel live
   mxctl haptic [play X|level N|demo]
   mxctl run [-c CONFIG]         daemon: apply the mapping from the config file
+  mxctl edit                    graphical editor for the action ring
   mxctl init-config             write an example config
 """
 from __future__ import annotations
@@ -433,12 +434,62 @@ class UInput:
 
 
 # ───────────────────────────── actions / config ───────────────────────────────────
+SCRIPTS_DIR = CONFIG_PATH.parent / "scripts"
+RING_PATH = CONFIG_PATH.parent / "ring.toml"
+
+
+def _gtoggle(schema: str, key: str, a: str, b: str) -> str:
+    """Shell snippet that flips a gsettings key between two values."""
+    return (f"if [ \"$(gsettings get {schema} {key})\" = \"{a}\" ]; then gsettings set {schema} {key} \"{b}\"; "
+            f"else gsettings set {schema} {key} \"{a}\"; fi")
+
+
+# name: (title, icon, action spec) – usable as action = "@name" or { builtin = "name" }
+BUILTINS = {
+    "lock": ("Lock screen", "system-lock-screen-symbolic", {"command": "loginctl lock-session"}),
+    "suspend": ("Suspend", "weather-clear-night-symbolic", {"command": "systemctl suspend"}),
+    "logout": ("Log out…", "system-log-out-symbolic", {"command": "gnome-session-quit --logout"}),
+    "power-off": ("Power off…", "system-shutdown-symbolic", {"command": "gnome-session-quit --power-off"}),
+    "reboot": ("Restart…", "system-reboot-symbolic", {"command": "gnome-session-quit --reboot"}),
+    "screenshot": ("Screenshot", "camera-photo-symbolic", {"key": "print"}),
+    "screenshot-window": ("Screenshot window", "camera-web-symbolic", {"key": "alt+print"}),
+    "screencast": ("Record screen", "media-record-symbolic", {"key": "ctrl+shift+alt+r"}),
+    "overview": ("Activities", "view-grid-symbolic", {"key": "super"}),
+    "app-grid": ("Show apps", "view-app-grid-symbolic", {"key": "super+a"}),
+    "notifications": ("Notifications", "preferences-system-notifications-symbolic", {"key": "super+v"}),
+    "workspace-left": ("Workspace left", "go-previous-symbolic", {"key": "super+page_up"}),
+    "workspace-right": ("Workspace right", "go-next-symbolic", {"key": "super+page_down"}),
+    "switch-window": ("Last window", "view-dual-symbolic", {"key": "alt+tab"}),
+    "close-window": ("Close window", "window-close-symbolic", {"key": "alt+f4"}),
+    "minimize": ("Minimize", "window-minimize-symbolic", {"key": "super+h"}),
+    "maximize": ("Maximize", "window-maximize-symbolic", {"key": "super+up"}),
+    "volume-up": ("Volume up", "audio-volume-high-symbolic", {"key": "volumeup"}),
+    "volume-down": ("Volume down", "audio-volume-low-symbolic", {"key": "volumedown"}),
+    "mute": ("Mute", "audio-volume-muted-symbolic", {"key": "mute"}),
+    "mic-mute": ("Mute microphone", "microphone-sensitivity-muted-symbolic", {"key": "micmute"}),
+    "play-pause": ("Play / pause", "media-playback-start-symbolic", {"key": "playpause"}),
+    "next": ("Next track", "media-skip-forward-symbolic", {"key": "nextsong"}),
+    "previous": ("Previous track", "media-skip-backward-symbolic", {"key": "previoussong"}),
+    "dark-mode": ("Dark mode on/off", "daytime-sunset-symbolic", {"command": _gtoggle(
+        "org.gnome.desktop.interface", "color-scheme", "'prefer-dark'", "'default'")}),
+    "night-light": ("Night light on/off", "night-light-symbolic", {"command": _gtoggle(
+        "org.gnome.settings-daemon.plugins.color", "night-light-enabled", "true", "false")}),
+    "do-not-disturb": ("Do not disturb on/off", "notifications-disabled-symbolic", {"command": _gtoggle(
+        "org.gnome.desktop.notifications", "show-banners", "true", "false")}),
+    "files": ("Files", "folder-symbolic", {"open": "~"}),
+    "settings": ("Settings", "emblem-system-symbolic", {"app": "org.gnome.Settings"}),
+}
+ACTION_FIELDS = {"key", "button", "command", "script", "open", "app", "builtin", "haptic", "scroll", "hscroll"}
+
+
 def parse_waveform(v) -> int | None:
     if v in (None, "", False):
         return None
     if isinstance(v, int):
         return v
     s = str(v).strip().upper().replace("-", "_").replace(" ", "_")
+    if s in ("NONE", "OFF"):
+        return None
     if s in WAVEFORMS:
         return WAVEFORMS[s]
     try:
@@ -447,25 +498,52 @@ def parse_waveform(v) -> int | None:
         raise ValueError(f"unknown haptic waveform: {v!r} (see `mxctl haptic`)") from None
 
 
+def script_path(name: str) -> Path:
+    p = Path(name).expanduser()
+    return p if p.is_absolute() else SCRIPTS_DIR / p
+
+
+def spawn(argv=None, shell: str | None = None):
+    try:
+        subprocess.Popen(shell if shell is not None else argv, shell=shell is not None, start_new_session=True,
+                         cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as e:
+        log.warning("could not start %s: %s", shell or argv, e)
+
+
 class Action:
-    """Action: key combo, mouse button, command, scrolling and/or haptics."""
+    """Action: key combo, mouse button, command, script, app, URL, scrolling and/or haptics.
+
+    As text: "ctrl+c" (key combo), "@lock" (built-in action) or "none"."""
 
     def __init__(self, spec):
         if isinstance(spec, str):
-            spec = {} if spec.lower() in ("", "none") else {"key": spec}
+            s = spec.strip()
+            spec = {} if s.lower() in ("", "none") else {"builtin": s[1:]} if s.startswith("@") else {"key": s}
         if not isinstance(spec, dict):
             raise ValueError(f"invalid action: {spec!r}")
-        unknown = set(spec) - {"key", "button", "command", "haptic", "scroll", "hscroll"}
+        unknown = set(spec) - ACTION_FIELDS
         if unknown:
             raise ValueError(f"unknown fields in action: {', '.join(sorted(unknown))}")
+        self.desc = ", ".join(f"{k}={v}" for k, v in spec.items()) or "none"
+        if spec.get("builtin"):
+            b = str(spec["builtin"])
+            if b not in BUILTINS:
+                raise ValueError(f"unknown built-in action {b!r} (available: {', '.join(BUILTINS)})")
+            spec = {**BUILTINS[b][2], **{k: v for k, v in spec.items() if k != "builtin"}}
         self.keys = [key_code(t) for t in spec["key"].split("+")] if spec.get("key") else []
         b = spec.get("button")
+        if b and str(b).lower() not in MOUSE_BUTTONS and str(b).upper() not in CODES:
+            raise ValueError(f"unknown mouse button {b!r} (left right middle back forward)")
         self.button = CODES[MOUSE_BUTTONS.get(str(b).lower(), str(b).upper())] if b else None
-        self.command = spec.get("command")
+        self.command = spec.get("command") or None
+        self.script = spec.get("script") or None
+        self.open = spec.get("open") or None
+        self.app = spec.get("app") or None
         self.haptic = parse_waveform(spec.get("haptic"))
         self.scroll = int(spec.get("scroll", 0))
         self.hscroll = int(spec.get("hscroll", 0))
-        self.desc = ", ".join(f"{k}={v}" for k, v in spec.items()) or "none"
 
     def press(self, ctx: "Daemon"):
         if self.haptic is not None:
@@ -483,8 +561,21 @@ class Action:
             ctx.ptr.emit(EV_REL, REL_HWHEEL_HI_RES, self.hscroll * 120)
         if self.command:
             log.info("starting: %s", self.command)
-            subprocess.Popen(self.command, shell=True, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            spawn(shell=self.command)
+        if self.script:
+            p = script_path(self.script)
+            if not p.is_file():
+                log.warning("script not found: %s", p)
+            else:
+                log.info("running script: %s", p)
+                spawn([str(p)] if os.access(p, os.X_OK) else ["sh", str(p)])
+        if self.open:
+            target = os.path.expanduser(self.open) if not re.match(r"^\w[\w+.-]*:", self.open) else self.open
+            log.info("opening: %s", target)
+            spawn(["gio", "open", target])
+        if self.app:
+            log.info("launching app: %s", self.app)
+            spawn(["gtk-launch", self.app.removesuffix(".desktop")])
 
     def release(self, ctx: "Daemon"):
         if self.keys and ctx.kbd:
@@ -535,50 +626,148 @@ def resolve_cid(name: str) -> int:
 
 class RingItem:
     def __init__(self, spec: dict):
-        unknown = set(spec) - {"label", "icon", "action"}
+        unknown = set(spec) - {"label", "icon", "action", "slot"}
         if unknown:
             raise ValueError(f"ring.items: unknown fields {', '.join(sorted(unknown))}")
+        self.spec = spec
         self.label = str(spec.get("label", ""))
         self.icon = str(spec.get("icon", ""))
+        self.slot = int(spec["slot"]) if "slot" in spec else None
         self.action = Action(spec.get("action", "none"))
+
+
+RING_FIELDS = {"enabled", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
+               "items", "look", "layout"}
+LAYOUT_DEFAULTS = {"slots": 0, "shape": "circle", "start": "top", "spread": 180}
+LAYOUT_CHOICES = {"shape": ("circle", "arc"), "start": ("top", "between", "bottom")}
+LOOK_DEFAULTS = {
+    "radius": 135, "item_size": 56, "icon_size": 24, "item_shape": "circle", "selected_scale": 1.15,
+    "opacity": 1.0,
+    "disc": True, "disc_color": "#18181c", "disc_opacity": 0.55,
+    "item_color": "#34343a", "item_opacity": 0.95, "icon_color": "#f2f2f2",
+    "selected_color": "accent", "selected_icon_color": "#ffffff",
+    "link": "polygon", "link_color": "#ffffff", "link_opacity": 0.35, "link_width": 2.0, "fill_opacity": 0.06,
+    "vector_color": "#ff3b30", "vector_width": 3.0,
+    "labels": "center", "label_size": 10.5,
+    "empty_slots": True, "dead_zone_marker": True,
+    "tilt": 18.0, "perspective": 900.0, "reach": 3.0,
+}
+LOOK_CHOICES = {"item_shape": ("circle", "rounded", "square"), "link": ("polygon", "circle", "none"),
+                "labels": ("center", "below", "none")}
+_HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _typed(section: str, d: dict, defaults: dict, choices: dict) -> dict:
+    unknown = set(d) - set(defaults)
+    if unknown:
+        raise ValueError(f"[{section}]: unknown fields {', '.join(sorted(unknown))}")
+    out = {}
+    for k, dv in defaults.items():
+        v = d.get(k, dv)
+        try:
+            v = (bool(v) if isinstance(dv, bool) else int(v) if isinstance(dv, int) else
+                 float(v) if isinstance(dv, float) else str(v))
+        except (TypeError, ValueError):
+            raise ValueError(f"[{section}] {k}: invalid value {v!r}") from None
+        if k in choices and v not in choices[k]:
+            raise ValueError(f"[{section}] {k}: must be one of {', '.join(choices[k])}")
+        if k.endswith("_color") and not (_HEX.match(v) or (k == "selected_color" and v == "accent")):
+            raise ValueError(f"[{section}] {k}: colors are written as \"#rrggbb\"")
+        out[k] = v
+    return out
+
+
+def css_rgba(hexcolor: str, alpha: float) -> str:
+    r, g, b = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r}, {g}, {b}, {max(0.0, min(1.0, alpha)):.3f})"
 
 
 class RingConfig:
     def __init__(self, d: dict):
-        unknown = set(d) - {"button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic", "items", "look"}
+        unknown = set(d) - RING_FIELDS
         if unknown:
             raise ValueError(f"[ring]: unknown fields {', '.join(sorted(unknown))}")
+        self.enabled = bool(d.get("enabled", True))
         self.button = resolve_cid(str(d.get("button", "haptic")))
         self.delay = int(d.get("delay", 150)) / 1000
         self.dead_zone = int(d.get("dead_zone", 40))
         self.tap = Action(d.get("tap", "none"))
         self.hover_haptic = parse_waveform(d.get("hover_haptic", "SUBTLE_COLLISION"))
         self.open_haptic = parse_waveform(d.get("open_haptic", "WHISPER_COLLISION"))
-        self.items = [RingItem(i) for i in d.get("items", [])]
-        look = d.get("look", {})
-        unknown = set(look) - {"radius", "item_size", "tilt", "perspective", "vector_color", "vector_width", "reach"}
-        if unknown:
-            raise ValueError(f"[ring.look]: unknown fields {', '.join(sorted(unknown))}")
-        self.reach = float(look.get("reach", 3.0))     # max. virtual pointer travel, in dead_zones
+        self.layout = lay = _typed("ring.layout", d.get("layout", {}), LAYOUT_DEFAULTS, LAYOUT_CHOICES)
+        lk = _typed("ring.look", d.get("look", {}), LOOK_DEFAULTS, LOOK_CHOICES)
+        self.raw_look = lk
+        items = [RingItem(i) for i in d.get("items", [])]
+
+        # slots: fixed positions, mirror-symmetric to the vertical axis and evenly spaced
+        n = lay["slots"] or max([len(items)] + [i.slot + 1 for i in items if i.slot is not None])
+        if not 2 <= n <= 12:
+            raise ValueError("[ring.layout] slots must be between 2 and 12")
+        if len(items) > n:
+            raise ValueError(f"[ring] has {len(items)} items but only {n} slots")
+        self.slots: list[RingItem | None] = [None] * n
+        for it in items:
+            if it.slot is not None:
+                if not 0 <= it.slot < n:
+                    raise ValueError(f"ring item {it.label!r}: slot {it.slot} does not exist (0–{n - 1})")
+                if self.slots[it.slot]:
+                    raise ValueError(f"ring items {self.slots[it.slot].label!r} and {it.label!r} share slot {it.slot}")
+                self.slots[it.slot] = it
+        free = (k for k in range(n) if self.slots[k] is None)
+        for it in items:
+            if it.slot is None:
+                self.slots[next(free)] = it
+        if not any(self.slots):
+            raise ValueError("[ring] needs at least one [[ring.items]]")
+        self.angles, self.gap = ring_angles(n, lay["shape"], lay["start"], lay["spread"])
+
+        self.reach = max(1.2, lk["reach"])     # max. virtual pointer travel, in dead_zones
         self.look = {
-            "radius": int(look.get("radius", 135)),
-            "item": int(look.get("item_size", 56)),
-            "tilt": float(look.get("tilt", 18)),
-            "perspective": float(look.get("perspective", 900)),
-            "color": str(look.get("vector_color", "#ff3b30")),
-            "width": float(look.get("vector_width", 3)),
-            "dead": 1 / self.reach,
+            "radius": lk["radius"], "item": lk["item_size"], "icon": lk["icon_size"], "shape": lk["item_shape"],
+            "sel_scale": lk["selected_scale"], "opacity": lk["opacity"],
+            "disc": css_rgba(lk["disc_color"], lk["disc_opacity"]) if lk["disc"] else None,
+            "item_bg": css_rgba(lk["item_color"], lk["item_opacity"]),
+            "icon_color": css_rgba(lk["icon_color"], 1),
+            "sel_bg": "accent" if lk["selected_color"] == "accent" else css_rgba(lk["selected_color"], 1),
+            "sel_icon": css_rgba(lk["selected_icon_color"], 1),
+            "link": lk["link"], "link_color": css_rgba(lk["link_color"], lk["link_opacity"]),
+            "fill_color": css_rgba(lk["link_color"], lk["fill_opacity"]), "link_width": lk["link_width"],
+            "closed": lay["shape"] == "circle",
+            "color": lk["vector_color"], "width": lk["vector_width"],
+            "labels": lk["labels"], "label_size": lk["label_size"],
+            "empty": lk["empty_slots"], "deadzone": lk["dead_zone_marker"],
+            "tilt": lk["tilt"], "perspective": lk["perspective"], "dead": 1 / self.reach,
         }
-        if not 2 <= len(self.items) <= 12:
-            raise ValueError("[ring] needs 2 to 12 [[ring.items]]")
+
+    @property
+    def items(self) -> list[RingItem]:
+        return [i for i in self.slots if i]
+
+    def show_items(self) -> list[dict]:
+        return [{"label": it.label, "icon": it.icon, "angle": round(a, 3)} if it else
+                {"empty": True, "angle": round(a, 3)} for it, a in zip(self.slots, self.angles)]
 
     def sector(self, x: float, y: float) -> int:
-        """Sector for movement (x, y); 0 = top, clockwise; -1 = center."""
+        """Slot for movement (x, y); -1 = center, empty slot or outside an arc."""
         if math.hypot(x, y) < self.dead_zone:
             return -1
         ang = math.degrees(math.atan2(x, -y)) % 360
-        n = len(self.items)
-        return int(round(ang / (360 / n))) % n
+        dist = [abs((ang - a + 180) % 360 - 180) for a in self.angles]
+        k = min(range(len(dist)), key=dist.__getitem__)
+        if dist[k] > self.gap / 2 + 0.01 or self.slots[k] is None:
+            return -1
+        return k
+
+
+def ring_angles(n: int, shape: str, start: str, spread: float) -> tuple[list[float], float]:
+    """Slot angles in degrees (0 = top, clockwise). Always mirror-symmetric to the vertical axis."""
+    if shape == "arc":
+        spread = max(30.0, min(330.0, float(spread)))
+        center = 180.0 if start == "bottom" else 0.0
+        gap = spread / (n - 1)
+        return [(center - spread / 2 + k * gap) % 360 for k in range(n)], gap
+    off = 0.5 if start == "between" else 0.0
+    return [((k + off) * 360 / n) % 360 for k in range(n)], 360 / n
 
 
 class RingClient:
@@ -627,6 +816,8 @@ class Config:
             cid = resolve_cid(name)
             self.buttons[cid] = ButtonConfig(cid, spec)
         self.ring = RingConfig(data["ring"]) if data.get("ring") else None
+        if self.ring and not self.ring.enabled:
+            self.ring = None
         if self.ring and self.ring.button in self.buttons:
             raise ValueError("the ring button must not also be listed under [buttons]")
         tw = data.get("thumbwheel")
@@ -642,8 +833,20 @@ class Config:
 
     @classmethod
     def load(cls, path: Path) -> "Config":
+        """config.toml; the ring comes from ring.toml next to it (written by mxctl-editor) if that exists."""
         with open(path, "rb") as f:
-            return cls(tomllib.load(f))
+            data = tomllib.load(f)
+        ring_path = path.parent / "ring.toml"
+        if ring_path.exists():
+            try:
+                with open(ring_path, "rb") as f:
+                    rd = tomllib.load(f)
+            except tomllib.TOMLDecodeError as e:
+                raise ValueError(f"{ring_path}: {e}") from None
+            if "ring" in data:
+                log.warning("[ring] in %s is ignored – %s is used", path, ring_path)
+            data["ring"] = rd.get("ring", {})
+        return cls(data)
 
     def all_actions(self):
         acts = [a for b in self.buttons.values() for a in b.actions()]
@@ -926,7 +1129,7 @@ class Daemon:
         self.haptic(rc.open_haptic)
         self.ring_ui.send({"cmd": "show", "selected": r["sel"], "look": rc.look,
                            "x": r["vx"], "y": r["vy"],
-                           "items": [{"label": i.label, "icon": i.icon} for i in rc.items]})
+                           "items": rc.show_items()})
 
     def ring_move(self, dx: int, dy: int):
         r, rc = self.ring, self.cfg.ring
@@ -960,7 +1163,7 @@ class Daemon:
         if r["shown"]:
             self.ring_ui.send({"cmd": "hide", "activated": sel})
         if sel >= 0:
-            item = rc.items[sel]
+            item = rc.slots[sel]
             log.debug("Ring → %s (%s)", item.label, item.action.desc)
             item.action.fire(self)
         elif not r["shown"]:
@@ -1053,9 +1256,18 @@ DEFAULT_CONFIG = """\
 #   key     = "ctrl+shift+t"        key combo (names as in linux/input-event-codes.h without KEY_)
 #   button  = "middle"              mouse button: left right middle back forward
 #   command = "gnome-calculator"    run a shell command
+#   script  = "backup.sh"           run a script from ~/.config/mxmaster/scripts/ (or an absolute path)
+#   app     = "org.gnome.Nautilus"  launch an installed app (desktop file id)
+#   open    = "https://…" / "~/Downloads"   open a URL, file or folder with its default app
+#   builtin = "lock"                built-in action (see below), same as writing "@lock"
 #   scroll  = 3 / hscroll = -3      scroll (in detents)
 #   haptic  = "HAPPY_ALERT"         play a haptic waveform (list: mxctl haptic)
 # "none" = swallow the button, do nothing.
+#
+# Built-in actions ("@name"): lock suspend logout power-off reboot screenshot screenshot-window
+#   screencast overview app-grid notifications workspace-left workspace-right switch-window
+#   close-window minimize maximize volume-up volume-down mute mic-mute play-pause next previous
+#   dark-mode night-light do-not-disturb files settings
 
 [device]
 match = "MX Master"        # part of the device name
@@ -1082,42 +1294,8 @@ right = "super+page_down"                                      # workspace right
 # press = "alt+left"
 
 # ── Action ring ────────────────────────────────────────────────────────
-# Hold the button → the ring appears at the pointer; move the mouse towards an item
-# (every change gives a haptic tick), release = run it.
-# Releasing in the center = cancel. Display: GNOME extension mxctl-ring@mxmaster.local
-[ring]
-button = "haptic"          # thumb panel with haptics
-delay = 150                # ms to hold until the ring appears (movement shows it immediately)
-dead_zone = 40             # mouse travel until an item is selected
-tap = "none"               # short tap without movement (e.g. "super")
-hover_haptic = "SUBTLE_COLLISION"
-open_haptic = "WHISPER_COLLISION"
-
-[ring.look]                # appearance – changes only need a service restart
-radius = 135               # distance center → icons (px)
-item_size = 56             # icon diameter (px)
-tilt = 18                  # max. tilt of the 3D disc in degrees (negative = reversed, 0 = flat)
-perspective = 900          # viewing distance for the 3D effect (smaller = stronger)
-vector_color = "#ff3b30"   # color of the direction line
-vector_width = 3           # line width (px)
-reach = 3.0                # how far the invisible pointer reaches (in dead_zones)
-
-# Items clockwise, starting at the top (2–12).
-# icon = name of an icon from the icon theme (look them up e.g. in "Icon Library")
-[[ring.items]]
-label = "Screenshot"
-icon = "camera-photo-symbolic"
-action = "print"
-
-[[ring.items]]
-label = "Terminal"
-icon = "utilities-terminal-symbolic"
-action = { command = "ptyxis --new-window" }
-
-[[ring.items]]
-label = "Close window"
-icon = "window-close-symbolic"
-action = { key = "alt+f4", haptic = "DAMP_COLLISION" }
+# The action ring lives in ring.toml next to this file.
+# Easiest way to change it: the graphical editor  →  mxctl edit
 
 # ── Thumb wheel (commented out = normal horizontal scrolling) ──────────
 # [thumbwheel]
@@ -1127,6 +1305,107 @@ action = { key = "alt+f4", haptic = "DAMP_COLLISION" }
 # haptic = "WHISPER_COLLISION"   # noticeable "detent" per step
 # invert = false
 """
+
+
+DEFAULT_RING = """\
+# mxctl action ring – edit with `mxctl edit` (graphical) or by hand.
+# Note: saving in the editor rewrites this file (comments are not kept).
+#
+# Hold the ring button → the ring appears at the pointer; move the mouse towards an item
+# (every change gives a haptic tick), release = run it. Releasing in the center = cancel.
+# Display: GNOME extension mxctl-ring@mxmaster.local
+
+[ring]
+enabled = true
+button = "haptic"          # thumb panel with haptics
+delay = 150                # ms to hold until the ring appears (movement shows it immediately)
+dead_zone = 40             # mouse travel until an item is selected
+tap = "none"               # short tap without movement (e.g. "@overview")
+hover_haptic = "SUBTLE_COLLISION"
+open_haptic = "WHISPER_COLLISION"
+
+[ring.layout]              # positions are always mirror-symmetric to the vertical axis, evenly spaced
+slots = 3                  # number of positions (2–12); empty ones are allowed
+shape = "circle"           # circle | arc
+start = "top"              # circle: top | between (two items share the top) – arc: top | bottom
+spread = 180               # arc only: angle covered by the arc
+
+[ring.look]
+radius = 135               # distance center → icons (px)
+item_size = 56             # diameter of the item buttons (px)
+icon_size = 24             # icon size (px)
+item_shape = "circle"      # circle | rounded | square
+selected_scale = 1.15      # growth of the selected item
+opacity = 1.0              # overall opacity of the ring
+disc = true                # background disc
+disc_color = "#18181c"
+disc_opacity = 0.55
+item_color = "#34343a"
+item_opacity = 0.95
+icon_color = "#f2f2f2"
+selected_color = "accent"  # "accent" = system accent color, or "#rrggbb"
+selected_icon_color = "#ffffff"
+link = "polygon"           # how the items are connected: polygon | circle | none
+link_color = "#ffffff"
+link_opacity = 0.35
+link_width = 2.0
+fill_opacity = 0.06        # fill of the polygon
+vector_color = "#ff3b30"   # direction line
+vector_width = 3.0
+labels = "center"          # center | below | none
+label_size = 10.5
+empty_slots = true         # show empty positions as small markers
+dead_zone_marker = true
+tilt = 18.0                # max. tilt of the 3D disc in degrees (negative = reversed, 0 = flat)
+perspective = 900.0        # viewing distance for the 3D effect (smaller = stronger)
+reach = 3.0                # how far the invisible pointer reaches (in dead_zones)
+
+# Items: slot 0 is the first position (top, or left end of an arc), counting clockwise.
+# icon = name of an icon from the icon theme (the editor has a picker)
+[[ring.items]]
+slot = 0
+label = "Screenshot"
+icon = "camera-photo-symbolic"
+action = "@screenshot"
+
+[[ring.items]]
+slot = 1
+label = "Terminal"
+icon = "utilities-terminal-symbolic"
+action = { command = "ptyxis --new-window" }
+
+[[ring.items]]
+slot = 2
+label = "Close window"
+icon = "window-close-symbolic"
+action = { builtin = "close-window", haptic = "DAMP_COLLISION" }
+"""
+
+EXAMPLE_SCRIPT = """\
+#!/bin/sh
+# Example mxctl script. Scripts in ~/.config/mxmaster/scripts/ can be put on the ring or on buttons:
+#   action = { script = "example.sh" }
+# They run in your home directory with your normal session environment.
+notify-send "mxctl" "Hello from example.sh"
+"""
+
+
+def write_defaults(cfg_path: Path, force=False) -> list[Path]:
+    """Create config.toml, ring.toml and the scripts folder if missing; returns written files."""
+    done = []
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    for p, text in ((cfg_path, DEFAULT_CONFIG), (cfg_path.parent / "ring.toml", DEFAULT_RING)):
+        if force or not p.exists():
+            p.write_text(text)
+            done.append(p)
+    sd = cfg_path.parent / "scripts"
+    if not sd.exists():
+        sd.mkdir()
+        ex = sd / "example.sh"
+        ex.write_text(EXAMPLE_SCRIPT)
+        ex.chmod(0o755)
+        done.append(ex)
+    return done
 
 
 def need_device(match: str) -> Device:
@@ -1208,9 +1487,8 @@ def cmd_watch(a):
 def cmd_run(a):
     path = Path(a.config)
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(DEFAULT_CONFIG)
-        log.info("example config written: %s", path)
+        for p in write_defaults(path):
+            log.info("example config written: %s", p)
     try:
         cfg = Config.load(path)
     except (ValueError, tomllib.TOMLDecodeError) as e:
@@ -1221,10 +1499,14 @@ def cmd_run(a):
 def cmd_init_config(a):
     path = Path(a.config)
     if path.exists() and not a.force:
-        sys.exit(f"{path} already exists (--force to overwrite)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(DEFAULT_CONFIG)
-    print(f"written: {path}")
+        sys.exit(f"{path} already exists (--force to overwrite config.toml and ring.toml)")
+    for p in write_defaults(path, force=a.force):
+        print(f"written: {p}")
+
+
+def cmd_edit(a):
+    editor = Path(__file__).resolve().parent / "mxctl-editor"
+    os.execv(sys.executable, [sys.executable, str(editor), *(["-c", a.config] if a.config else [])])
 
 
 def main():
@@ -1243,6 +1525,9 @@ def main():
     s = sub.add_parser("run", help="start the daemon")
     s.add_argument("-c", "--config", default=str(CONFIG_PATH))
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("edit", help="open the graphical ring editor")
+    s.add_argument("-c", "--config", default=None)
+    s.set_defaults(fn=cmd_edit)
     s = sub.add_parser("init-config", help="write an example config")
     s.add_argument("-c", "--config", default=str(CONFIG_PATH))
     s.add_argument("--force", action="store_true")

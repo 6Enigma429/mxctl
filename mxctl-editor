@@ -1,0 +1,1243 @@
+#!/usr/bin/env python3
+"""mxctl-editor – graphical editor for the mxctl action ring (GTK 4 + libadwaita).
+
+Click a position in the preview to edit it, drag an item onto another position to move or swap it.
+"Save & apply" writes ~/.config/mxmaster/ring.toml and restarts the mxmaster service.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tomllib
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_foreign("cairo")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_mxctl():
+    loader = SourceFileLoader("mxctl", str(HERE / "mxctl"))
+    spec = importlib.util.spec_from_loader("mxctl", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+mx = _load_mxctl()
+
+GENERAL = {"enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
+           "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION"}
+ACTION_TYPES = [
+    ("none", "Nothing"), ("builtin", "Built-in action"), ("key", "Key combo"), ("command", "Shell command"),
+    ("script", "Script"), ("app", "Launch app"), ("open", "Open URL / file / folder"),
+    ("button", "Mouse button"), ("custom", "Custom (from ring.toml)"),
+]
+RING_BUTTONS = ["haptic", "gesture", "back", "forward", "middle", "smartshift"]
+HAPTICS = [("", "None")] + [(n, n.replace("_", " ").title()) for n in mx.WAVEFORMS]
+NEW_ITEM = {"label": "New item", "icon": "starred-symbolic", "action": "none", "_auto": True}
+SCRIPT_TEMPLATE = """#!/bin/sh
+# mxctl script – runs when you pick it on the action ring (or a button mapped to it).
+# It runs in your home folder with your normal desktop session. Examples:
+#   notify-send "Hello"                       show a notification
+#   gio open https://example.org              open a website
+#   loginctl lock-session                     lock the screen
+notify-send "mxctl" "{name} ran"
+"""
+
+
+# ───────────────────────────── state ↔ TOML ─────────────────────────────
+def tval(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(round(v, 4))
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else json.dumps(k)} = {tval(x)}"
+                                for k, x in v.items()) + " }"
+    if isinstance(v, list):
+        return "[" + ", ".join(tval(x) for x in v) + "]"
+    raise TypeError(f"cannot write {v!r}")
+
+
+def coerce(default, v):
+    if isinstance(default, bool):
+        return bool(v)
+    if isinstance(default, int):
+        return int(round(v))
+    if isinstance(default, float):
+        return round(float(v), 4)
+    return v
+
+
+def state_from_raw(raw: dict) -> dict:
+    rc = mx.RingConfig(raw)     # raises ValueError if broken
+    st = {k: raw.get(k, d) for k, d in GENERAL.items()}
+    st["layout"] = {k: coerce(d, raw.get("layout", {}).get(k, d)) for k, d in mx.LAYOUT_DEFAULTS.items()}
+    st["layout"]["slots"] = len(rc.slots)
+    st["look"] = dict(rc.raw_look)
+    st["slots"] = [{"label": it.label, "icon": it.icon, "action": it.spec.get("action", "none"), "_auto": False}
+                   if it else None for it in rc.slots]
+    return st
+
+
+def raw_from_state(st: dict) -> dict:
+    d = {k: st[k] for k in GENERAL}
+    d["layout"] = dict(st["layout"])
+    d["look"] = dict(st["look"])
+    d["items"] = [{"slot": i, "label": it["label"], "icon": it["icon"], "action": it["action"]}
+                  for i, it in enumerate(st["slots"]) if it]
+    return d
+
+
+def dump_ring(st: dict) -> str:
+    out = ["# mxctl action ring – written by mxctl-editor (`mxctl edit`).",
+           "# Hand-editing is fine; the editor rewrites this file on save (comments are not kept).",
+           "", "[ring]"]
+    out += [f"{k} = {tval(st[k])}" for k in GENERAL]
+    out += ["", "[ring.layout]"] + [f"{k} = {tval(v)}" for k, v in st["layout"].items()]
+    out += ["", "[ring.look]"] + [f"{k} = {tval(v)}" for k, v in st["look"].items()]
+    for i, it in enumerate(st["slots"]):
+        if it:
+            out += ["", "[[ring.items]]", f"slot = {i}", f"label = {tval(it['label'])}",
+                    f"icon = {tval(it['icon'])}", f"action = {tval(it['action'])}"]
+    return "\n".join(out) + "\n"
+
+
+def action_parts(a):
+    """raw action → (type, value, haptic)"""
+    if a is None or (isinstance(a, str) and a.strip().lower() in ("", "none")):
+        return "none", "", ""
+    if isinstance(a, str):
+        s = a.strip()
+        return ("builtin", s[1:], "") if s.startswith("@") else ("key", s, "")
+    d = dict(a)
+    h = d.pop("haptic", "") or ""
+    if not d:
+        return "none", "", h
+    if len(d) == 1:
+        k, v = next(iter(d.items()))
+        if k in ("builtin", "key", "command", "script", "app", "open", "button"):
+            return k, str(v), h
+    return "custom", a, ""
+
+
+def make_action(t, v, h):
+    if t == "custom":
+        return v
+    if t == "none" or v in (None, ""):
+        return {"haptic": h} if h else "none"
+    if not h:
+        if t == "builtin":
+            return "@" + v
+        if t == "key":
+            return v
+        return {t: v}
+    return {t: v, "haptic": h}
+
+
+def direction_name(a: float) -> str:
+    names = ["top", "upper right", "right", "lower right", "bottom", "lower left", "left", "upper left"]
+    return names[int(((a % 360) + 22.5) // 45) % 8]
+
+
+def hex_rgb(h: str):
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def rgba_hex(c: Gdk.RGBA) -> str:
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(x * 255))) for x in (c.red, c.green, c.blue))
+
+
+def list_scripts() -> list[str]:
+    if not mx.SCRIPTS_DIR.is_dir():
+        return []
+    return sorted(p.name for p in mx.SCRIPTS_DIR.iterdir() if p.is_file() and not p.name.startswith("."))
+
+
+def list_apps():
+    apps = [a for a in Gio.AppInfo.get_all() if a.should_show() and a.get_id()]
+    return sorted(apps, key=lambda a: a.get_display_name().lower())
+
+
+def app_icon_name(app, theme) -> str:
+    ic = app.get_icon()
+    if isinstance(ic, Gio.ThemedIcon) and ic.get_names():
+        n = ic.get_names()[0]
+        return n + "-symbolic" if theme.has_icon(n + "-symbolic") else n
+    return "application-x-executable-symbolic"
+
+
+# ───────────────────────────── row helpers ─────────────────────────────
+def combo_row(title, options, current, cb, subtitle=None, search=False):
+    row = Adw.ComboRow(title=title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    row.set_model(Gtk.StringList.new([label for _, label in options]))
+    if search:
+        row.set_expression(Gtk.PropertyExpression.new(Gtk.StringObject, None, "string"))
+        row.set_enable_search(True)
+    vals = [v for v, _ in options]
+    row.set_selected(vals.index(current) if current in vals else 0)
+    row.connect("notify::selected", lambda r, _p: cb(vals[r.get_selected()]))
+    return row
+
+
+def spin_row(title, value, lo, hi, step, cb, digits=0, subtitle=None):
+    adj = Gtk.Adjustment.new(value, lo, hi, step, step * 10, 0)
+    row = Adw.SpinRow(title=title, adjustment=adj, digits=digits)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    row.connect("notify::value", lambda r, _p: cb(r.get_value()))
+    return row
+
+
+def switch_row(title, value, cb, subtitle=None):
+    row = Adw.SwitchRow(title=title, active=value)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    row.connect("notify::active", lambda r, _p: cb(r.get_active()))
+    return row
+
+
+def _scale(value, lo, hi, cb, pct=True):
+    sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 0.01 if pct else 1)
+    sc.set_value(value)
+    sc.set_size_request(170, -1)
+    sc.set_valign(Gtk.Align.CENTER)
+    sc.set_draw_value(True)
+    sc.set_value_pos(Gtk.PositionType.LEFT)
+    if pct:
+        sc.set_format_value_func(lambda _s, v: f"{round(v * 100)} %")
+    sc.connect("value-changed", lambda s: cb(round(s.get_value(), 2)))
+    return sc
+
+
+def scale_row(title, value, cb, subtitle=None):
+    row = Adw.ActionRow(title=title, subtitle=subtitle or "")
+    row.add_suffix(_scale(value, 0, 1, cb))
+    return row
+
+
+def color_row(title, hexv, cb, alpha=None, acb=None, subtitle=None):
+    row = Adw.ActionRow(title=title, subtitle=subtitle or "")
+    if alpha is not None:
+        row.add_suffix(_scale(alpha, 0, 1, acb))
+    btn = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False), valign=Gtk.Align.CENTER)
+    c = Gdk.RGBA()
+    c.parse(hexv)
+    btn.set_rgba(c)
+    btn.connect("notify::rgba", lambda b, _p: cb(rgba_hex(b.get_rgba())))
+    row.add_suffix(btn)
+    return row
+
+
+def shape_path(cr, x, y, d, shape):
+    r = {"circle": d / 2, "rounded": d * 0.28, "square": d * 0.1}.get(shape, d / 2)
+    x0, y0 = x - d / 2, y - d / 2
+    cr.new_sub_path()
+    cr.arc(x0 + d - r, y0 + r, r, -math.pi / 2, 0)
+    cr.arc(x0 + d - r, y0 + d - r, r, 0, math.pi / 2)
+    cr.arc(x0 + r, y0 + d - r, r, math.pi / 2, math.pi)
+    cr.arc(x0 + r, y0 + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+def pill_text(cr, text, x, y, size, bold=True, bg=0.55):
+    cr.select_font_face("Cantarell", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(size)
+    ext = cr.text_extents(text)
+    w, h = ext.x_advance + size * 1.4, size * 1.9
+    if bg:
+        r = min(8, h / 2)
+        x0, y0 = x - w / 2, y - h / 2
+        cr.new_sub_path()
+        cr.arc(x0 + w - r, y0 + r, r, -math.pi / 2, 0)
+        cr.arc(x0 + w - r, y0 + h - r, r, 0, math.pi / 2)
+        cr.arc(x0 + r, y0 + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x0 + r, y0 + r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+        cr.set_source_rgba(0, 0, 0, bg)
+        cr.fill()
+    cr.set_source_rgba(1, 1, 1, 1)
+    cr.move_to(x - ext.x_advance / 2, y + size * 0.36)
+    cr.show_text(text)
+
+
+# ───────────────────────────── preview ─────────────────────────────
+class RingPreview(Gtk.Widget):
+    def __init__(self, ed: "Editor"):
+        super().__init__(hexpand=True, vexpand=True)
+        self.ed = ed
+        self.set_size_request(460, 460)
+        self.drag_from = None
+        self.drag_start = (0, 0)
+        self.drag_pos = None
+        g = Gtk.GestureDrag()
+        g.connect("drag-begin", self._begin)
+        g.connect("drag-update", self._update)
+        g.connect("drag-end", self._end)
+        self.add_controller(g)
+        Adw.StyleManager.get_default().connect("notify::accent-color", lambda *_: self.queue_draw())
+
+    def geometry(self):
+        st = self.ed.state
+        lk, lay = st["look"], st["layout"]
+        w, h = self.get_width(), self.get_height()
+        below = 2 * (lk["label_size"] * 2.4 + 6) if lk["labels"] == "below" else 0
+        extent = 2 * lk["radius"] + lk["item_size"] * lk["selected_scale"] + 48 + below
+        s = min(1.5, min(w, h) / extent)
+        cx, cy = w / 2, h / 2
+        angles, _ = mx.ring_angles(lay["slots"], lay["shape"], lay["start"], lay["spread"])
+        R = lk["radius"] * s
+        pts = [(cx + R * math.sin(math.radians(a)), cy - R * math.cos(math.radians(a))) for a in angles]
+        return s, cx, cy, pts, angles
+
+    def slot_at(self, x, y):
+        s, _, _, pts, _ = self.geometry()
+        r = self.ed.state["look"]["item_size"] * s / 2 + 10
+        best = min(range(len(pts)), key=lambda i: math.hypot(pts[i][0] - x, pts[i][1] - y))
+        return best if math.hypot(pts[best][0] - x, pts[best][1] - y) <= r else None
+
+    def _begin(self, _g, x, y):
+        self.drag_from = self.slot_at(x, y)
+        self.drag_start = (x, y)
+        self.drag_pos = None
+        if self.drag_from is not None:
+            self.ed.select(self.drag_from)
+
+    def _update(self, _g, dx, dy):
+        if self.drag_from is None or not self.ed.state["slots"][self.drag_from]:
+            return
+        if self.drag_pos or math.hypot(dx, dy) > 8:
+            self.drag_pos = (self.drag_start[0] + dx, self.drag_start[1] + dy)
+            self.queue_draw()
+
+    def _end(self, _g, dx, dy):
+        src, pos = self.drag_from, self.drag_pos
+        self.drag_from = self.drag_pos = None
+        if src is not None and pos is not None:
+            dst = self.slot_at(*pos)
+            if dst is not None and dst != src:
+                sl = self.ed.state["slots"]
+                sl[src], sl[dst] = sl[dst], sl[src]
+                self.ed.select(dst)
+                self.ed.changed(rebuild=("item",))
+        self.queue_draw()
+
+    def do_snapshot(self, snap):
+        st = self.ed.state
+        lk, lay, slots = st["look"], st["layout"], st["slots"]
+        w, h = self.get_width(), self.get_height()
+        if w < 20 or h < 20:
+            return
+        s, cx, cy, pts, angles = self.geometry()
+        R, item = lk["radius"] * s, lk["item_size"] * s
+        sel = self.ed.sel
+        n = len(slots)
+        rect = Graphene.Rect().init(0, 0, w, h)
+        accent = Adw.StyleManager.get_default().get_accent_color_rgba()
+        sel_rgb = (accent.red, accent.green, accent.blue) if lk["selected_color"] == "accent" else hex_rgb(lk["selected_color"])
+
+        # "wallpaper" behind, so transparency is visible
+        cr = snap.append_cairo(rect)
+        g = cairo.LinearGradient(0, 0, w, h)
+        g.add_color_stop_rgb(0, 0.16, 0.22, 0.36)
+        g.add_color_stop_rgb(0.55, 0.36, 0.24, 0.42)
+        g.add_color_stop_rgb(1, 0.62, 0.42, 0.30)
+        cr.set_source(g)
+        cr.paint()
+        cr.set_source_rgba(1, 1, 1, 0.05)
+        for k in range(0, int(w + h), 28):
+            cr.move_to(k, 0)
+            cr.line_to(k - h, h)
+        cr.set_line_width(10)
+        cr.stroke()
+        del cr
+
+        snap.push_opacity(lk["opacity"])
+        cr = snap.append_cairo(rect)
+        if lk["disc"]:
+            cr.arc(cx, cy, R + item / 2 + 16 * s, 0, 2 * math.pi)
+            cr.set_source_rgba(*hex_rgb(lk["disc_color"]), lk["disc_opacity"])
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, 0.10)
+            cr.set_line_width(1)
+            cr.stroke()
+        if lk["dead_zone_marker"]:
+            cr.arc(cx, cy, R / max(1.2, lk["reach"]), 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, 0.03)
+            cr.fill_preserve()
+            cr.set_dash([4, 4])
+            cr.set_source_rgba(1, 1, 1, 0.2)
+            cr.set_line_width(1)
+            cr.stroke()
+            cr.set_dash([])
+
+        shown = [i for i in range(n) if slots[i] or lk["empty_slots"]]
+        closed = lay["shape"] == "circle"
+        if lk["link"] != "none" and len(shown) >= 2:
+            if lk["link"] == "polygon":
+                for k, i in enumerate(shown):
+                    (cr.line_to if k else cr.move_to)(*pts[i])
+                if closed and len(shown) >= 3:
+                    cr.close_path()
+                    cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["fill_opacity"])
+                    cr.fill_preserve()
+            elif closed:
+                cr.arc(cx, cy, R, 0, 2 * math.pi)
+            else:
+                a0 = math.radians(angles[shown[0]])
+                acc = a0
+                for k in range(1, len(shown)):
+                    acc += math.radians((angles[shown[k]] - angles[shown[k - 1]]) % 360)
+                cr.arc(cx, cy, R, a0 - math.pi / 2, acc - math.pi / 2)
+            cr.set_source_rgba(*hex_rgb(lk["link_color"]), lk["link_opacity"])
+            cr.set_line_width(max(0.5, lk["link_width"] * s))
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.stroke()
+
+        # direction line towards the position being edited
+        if sel is not None and sel < n and slots[sel]:
+            vx, vy = pts[sel][0] - cx, pts[sel][1] - cy
+            vw = lk["vector_width"] * s
+            cr.set_source_rgb(*hex_rgb(lk["vector_color"]))
+            cr.set_line_width(vw)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.move_to(cx, cy)
+            cr.line_to(cx + vx * 0.8, cy + vy * 0.8)
+            cr.stroke()
+            for (px_, py_), r in (((cx, cy), vw * 1.3), ((cx + vx * 0.8, cy + vy * 0.8), vw * 1.6)):
+                cr.arc(px_, py_, r, 0, 2 * math.pi)
+                cr.fill()
+
+        for i, (x, y) in enumerate(pts):
+            it = slots[i]
+            if not it:
+                e = max(8, item * 0.3)
+                if lk["empty_slots"]:
+                    shape_path(cr, x, y, e, lk["item_shape"])
+                    cr.set_source_rgba(1, 1, 1, 0.05)
+                    cr.fill_preserve()
+                    cr.set_dash([3, 3])
+                    cr.set_source_rgba(1, 1, 1, 0.4)
+                    cr.set_line_width(1)
+                    cr.stroke()
+                    cr.set_dash([])
+                if i == sel:
+                    shape_path(cr, x, y, item, lk["item_shape"])
+                    cr.set_dash([5, 4])
+                    cr.set_source_rgb(*sel_rgb)
+                    cr.set_line_width(2)
+                    cr.stroke()
+                    cr.set_dash([])
+                continue
+            d = item * (lk["selected_scale"] if i == sel else 1)
+            shape_path(cr, x, y, d, lk["item_shape"])
+            if i == sel:
+                cr.set_source_rgb(*sel_rgb)
+            else:
+                cr.set_source_rgba(*hex_rgb(lk["item_color"]), lk["item_opacity"])
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, 0.55 if i == sel else 0.08)
+            cr.set_line_width(2)
+            cr.stroke()
+            if self.drag_pos and i == self.drag_from:
+                shape_path(cr, x, y, d, lk["item_shape"])
+                cr.set_source_rgba(0, 0, 0, 0.45)
+                cr.fill()
+        if self.drag_pos and self.drag_from is not None:
+            tgt = self.slot_at(*self.drag_pos)
+            if tgt is not None and tgt != self.drag_from:
+                shape_path(cr, *pts[tgt], item * 1.25, lk["item_shape"])
+                cr.set_source_rgb(*sel_rgb)
+                cr.set_line_width(3)
+                cr.stroke()
+            shape_path(cr, *self.drag_pos, item, lk["item_shape"])
+            cr.set_source_rgba(*hex_rgb(lk["item_color"]), 0.9)
+            cr.fill()
+        del cr
+
+        # icons
+        theme = Gtk.IconTheme.get_for_display(self.get_display())
+        for i, (x, y) in enumerate(pts):
+            it = slots[i]
+            if not it or not it["icon"]:
+                continue
+            at = self.drag_pos if (self.drag_pos and i == self.drag_from) else (x, y)
+            sz = lk["icon_size"] * s * (lk["selected_scale"] if i == sel else 1)
+            c = Gdk.RGBA()
+            c.parse(lk["selected_icon_color"] if i == sel and lk["selected_color"] != "accent" else
+                    "#ffffff" if i == sel else lk["icon_color"])
+            pt = theme.lookup_icon(it["icon"], None, max(8, int(sz)), self.get_scale_factor(),
+                                   Gtk.TextDirection.NONE, 0)
+            snap.save()
+            snap.translate(Graphene.Point().init(at[0] - sz / 2, at[1] - sz / 2))
+            pt.snapshot_symbolic(snap, sz, sz, [c])
+            snap.restore()
+
+        # labels
+        cr = snap.append_cairo(rect)
+        fs = lk["label_size"] * 1.33 * s
+        for i, (x, y) in enumerate(pts):
+            it = slots[i]
+            if it and not it["icon"]:
+                pill_text(cr, it["label"][:8], x, y, fs * 0.8, bg=0)
+            if it and lk["labels"] == "below" and it["label"]:
+                pill_text(cr, it["label"], x, y + item * lk["selected_scale"] / 2 + fs * 1.2, fs, bold=i == sel)
+        if lk["labels"] == "center" and sel is not None and sel < n and slots[sel] and slots[sel]["label"]:
+            pill_text(cr, slots[sel]["label"], cx, cy + R / max(1.2, lk["reach"]) + 6 + fs, fs)
+        del cr
+        snap.pop()
+
+
+# ───────────────────────────── icon chooser ─────────────────────────────
+class IconChooser(Adw.Dialog):
+    def __init__(self, parent, cb):
+        super().__init__(title="Choose an icon", content_width=600, content_height=600)
+        self.cb = cb
+        theme = Gtk.IconTheme.get_for_display(parent.get_display())
+        self.names = sorted(n for n in theme.get_icon_names() if n.endswith("-symbolic"))
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12, margin_end=12,
+                      margin_bottom=12)
+        self.search = Gtk.SearchEntry(placeholder_text="Search, e.g. lock, music, folder, terminal …")
+        self.search.connect("search-changed", lambda *_: self.fill())
+        self.search.connect("activate", lambda *_: self._use_typed())
+        box.append(self.search)
+        self.use_btn = Gtk.Button(visible=False, css_classes=["flat"])
+        self.use_btn.connect("clicked", lambda *_: self._use_typed())
+        box.append(self.use_btn)
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=12,
+                                min_children_per_line=6, homogeneous=True, row_spacing=4, column_spacing=4,
+                                valign=Gtk.Align.START)
+        sw = Gtk.ScrolledWindow(vexpand=True, child=self.flow)
+        box.append(sw)
+        tv.set_content(box)
+        self.set_child(tv)
+        self.fill()
+        self.present(parent)
+        self.search.grab_focus()
+
+    def fill(self):
+        q = self.search.get_text().strip().lower()
+        self.flow.remove_all()
+        hits = [n for n in self.names if q in n][:300]
+        for n in hits:
+            b = Gtk.Button(child=Gtk.Image(icon_name=n, pixel_size=24), tooltip_text=n.removesuffix("-symbolic"),
+                           css_classes=["flat"])
+            b.connect("clicked", lambda _b, name=n: self._pick(name))
+            self.flow.append(b)
+        self.use_btn.set_visible(bool(q) and q not in hits)
+        self.use_btn.set_label(f"Use the icon name “{q}”")
+
+    def _use_typed(self):
+        q = self.search.get_text().strip()
+        if q:
+            self._pick(q)
+
+    def _pick(self, name):
+        self.cb(name)
+        self.close()
+
+
+# ───────────────────────────── main window ─────────────────────────────
+class Editor(Adw.ApplicationWindow):
+    def __init__(self, app, cfg_path: Path):
+        super().__init__(application=app, title="MX Master Ring", default_width=1200, default_height=780)
+        self.cfg_path = cfg_path
+        self.ring_path = cfg_path.parent / "ring.toml"
+        self.sel = 0
+        self.dirty = False
+        self.state = self._load()
+        self.apps = None
+
+        header = Adw.HeaderBar()
+        self.stack = Adw.ViewStack()
+        header.set_title_widget(Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE))
+        prev = Gtk.Button(icon_name="view-reveal-symbolic", tooltip_text="Show the ring on screen for a moment")
+        prev.connect("clicked", lambda *_: self.preview_on_screen())
+        header.pack_start(prev)
+        self.apply_btn = Gtk.Button(label="Save & apply", css_classes=["suggested-action"])
+        self.apply_btn.connect("clicked", lambda *_: self.apply())
+        menu = Gio.Menu()
+        menu.append("Open scripts folder", "win.scripts")
+        menu.append("Open config folder", "win.config")
+        menu.append("Reload from disk", "win.reload")
+        menu.append("Reset to defaults", "win.defaults")
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
+        header.pack_end(self.apply_btn)
+        for name, fn in (("scripts", lambda: self._open_path(self._ensure_scripts())),
+                         ("config", lambda: self._open_path(self.cfg_path.parent)),
+                         ("reload", lambda: self._reset(self._load(), "Reloaded")),
+                         ("defaults", lambda: self._reset(state_from_raw(tomllib.loads(mx.DEFAULT_RING)["ring"]),
+                                                          "Defaults loaded – not saved yet", dirty=True))):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda _a, _p, f=fn: f())
+            self.add_action(act)
+
+        self.banner = Adw.Banner(revealed=False)
+        self.toasts = Adw.ToastOverlay()
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(header)
+        tv.add_top_bar(self.banner)
+
+        body = Gtk.Box()
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        self.preview = RingPreview(self)
+        left.append(self.preview)
+        left.append(Gtk.Label(label="Click a position to edit it · drag an item onto another position to move it",
+                              css_classes=["dim-label", "caption"], margin_bottom=10, margin_top=6))
+        body.append(left)
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        self.stack.set_size_request(460, -1)
+        body.append(self.stack)
+        self.toasts.set_child(body)
+        tv.set_content(self.toasts)
+        self.set_content(tv)
+
+        self.wraps = {}
+        for name, title, icon in (("item", "Item", "document-edit-symbolic"),
+                                  ("layout", "Layout", "view-grid-symbolic"),
+                                  ("look", "Look", "applications-graphics-symbolic"),
+                                  ("behavior", "Behavior", "input-mouse-symbolic")):
+            w = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
+            self.wraps[name] = w
+            self.stack.add_titled_with_icon(w, name, title, icon)
+        self.rebuild()
+        self.validate()
+        self.connect("close-request", self._on_close)
+        self.preview.set_focusable(True)
+        self.set_focus(self.preview)     # never start with focus in an entry (see rebuild)
+
+    # -- state --
+    def _load(self):
+        self.cfg_data = {}
+        try:
+            if self.cfg_path.exists():
+                self.cfg_data = tomllib.loads(self.cfg_path.read_text())
+        except tomllib.TOMLDecodeError as e:
+            print(f"config.toml: {e}", file=sys.stderr)
+        raw = None
+        try:
+            if self.ring_path.exists():
+                raw = tomllib.loads(self.ring_path.read_text()).get("ring")
+        except tomllib.TOMLDecodeError as e:
+            print(f"ring.toml: {e} – starting from defaults", file=sys.stderr)
+        if raw is None:
+            raw = self.cfg_data.get("ring")
+        try:
+            return state_from_raw(raw if raw else tomllib.loads(mx.DEFAULT_RING)["ring"])
+        except ValueError as e:
+            print(f"ring config: {e} – starting from defaults", file=sys.stderr)
+            return state_from_raw(tomllib.loads(mx.DEFAULT_RING)["ring"])
+
+    def _reset(self, state, msg, dirty=False):
+        self.state = state
+        self.sel = 0
+        self.rebuild()
+        self.changed(rebuild=(), dirty=dirty)
+        self.toast(msg)
+
+    def changed(self, rebuild=(), dirty=True):
+        self.dirty = bool(dirty)
+        self.set_title(("• " if self.dirty else "") + "MX Master Ring")
+        if rebuild:
+            self.rebuild(*rebuild)
+        self.preview.queue_draw()
+        self.validate()
+
+    def validate(self) -> str | None:
+        data = {k: v for k, v in self.cfg_data.items() if k != "ring"}
+        data["ring"] = raw_from_state(self.state)
+        try:
+            mx.Config(data)
+            err = None
+        except ValueError as e:
+            err = str(e)
+        self.banner.set_title(f"Problem: {err}" if err else "")
+        self.banner.set_revealed(err is not None)
+        self.apply_btn.set_sensitive(err is None)
+        return err
+
+    def select(self, i):
+        self.sel = i
+        self.rebuild("item")
+        self.stack.set_visible_child_name("item")
+        self.preview.queue_draw()
+
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast(title=msg, timeout=3))
+
+    def setter(self, section, key):
+        default = {"layout": mx.LAYOUT_DEFAULTS, "look": mx.LOOK_DEFAULTS}[section][key]
+
+        def set_(v):
+            self.state[section][key] = coerce(default, v)
+            if section == "layout":
+                GLib.idle_add(lambda: (self.changed(rebuild=("item",)), False)[1])
+            else:
+                self.changed()
+        return set_
+
+    def gset(self, key):
+        def set_(v):
+            self.state[key] = coerce(GENERAL[key], v)
+            self.changed()
+        return set_
+
+    # -- pages --
+    def rebuild(self, *names):
+        for name in names or self.wraps:
+            w = self.wraps[name]
+            # move focus away first: destroying a focused entry crashes GTK's Wayland input method
+            focus = self.get_focus()
+            if focus is not None and (focus == w or focus.is_ancestor(w)):
+                self.preview.grab_focus()
+            while (c := w.get_first_child()):
+                w.remove(c)
+            page = getattr(self, f"_page_{name}")()
+            page.set_vexpand(True)
+            w.append(page)
+
+    def _page_item(self):
+        st = self.state
+        page = Adw.PreferencesPage()
+        n = len(st["slots"])
+        self.sel = min(self.sel, n - 1)
+        i = self.sel
+        angles, _ = mx.ring_angles(n, st["layout"]["shape"], st["layout"]["start"], st["layout"]["spread"])
+        a = angles[i]
+        mirror = next((j for j, b in enumerate(angles) if abs(((360 - a) % 360) - b) < 0.01), None)
+        desc = f"{direction_name(a).capitalize()} · {a:.0f}°"
+        if mirror == i:
+            desc += " · on the mirror axis"
+        elif mirror is not None:
+            desc += f" · mirror image of position {mirror + 1}"
+        grp = Adw.PreferencesGroup(title=f"Position {i + 1} of {n}", description=desc)
+        page.add(grp)
+        it = st["slots"][i]
+        if it is None:
+            row = Adw.ActionRow(title="Empty position",
+                                subtitle="Shown as a small marker. Add an item here or drag one onto it.")
+            b = Gtk.Button(label="Add item", valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            b.connect("clicked", lambda *_: self._add_item(i))
+            row.add_suffix(b)
+            grp.add(row)
+            return page
+
+        e = Adw.EntryRow(title="Label", text=it["label"])
+
+        def on_label(row):
+            it["label"] = row.get_text()
+            it["_auto"] = False
+            self.changed()
+        e.connect("changed", on_label)
+        grp.add(e)
+        icon_row = Adw.ActionRow(title="Icon", subtitle=it["icon"] or "none (label is shown instead)")
+        icon_row.add_prefix(Gtk.Image(icon_name=it["icon"] or "image-missing-symbolic", pixel_size=24))
+        b = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        b.connect("clicked", lambda *_: IconChooser(self, lambda name: self._set_icon(it, name)))
+        icon_row.add_suffix(b)
+        icon_row.set_activatable_widget(b)
+        grp.add(icon_row)
+
+        ag = Adw.PreferencesGroup(title="Action", description="What happens when you release on this item")
+        page.add(ag)
+        t, v, h = action_parts(it["action"])
+        types = ACTION_TYPES if t == "custom" else ACTION_TYPES[:-1]
+        ag.add(combo_row("Type", types, t, lambda nt: self._set_type(it, nt, h)))
+        self._value_rows(ag, it, t, v, h)
+        if t != "custom":
+            hr = combo_row("Haptic feedback", HAPTICS, h, lambda nh: self._set_action(it, t, v, nh, rebuild=True),
+                           subtitle="Extra vibration when this item runs")
+            tb = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text="Feel it", css_classes=["flat"])
+            tb.connect("clicked", lambda *_: self._try_haptic(action_parts(it["action"])[2]))
+            hr.add_suffix(tb)
+            ag.add(hr)
+
+        dg = Adw.PreferencesGroup()
+        page.add(dg)
+        rm = Adw.ButtonRow(title="Remove item", css_classes=["destructive-action"])
+        rm.connect("activated", lambda *_: self._remove_item(i))
+        dg.add(rm)
+        return page
+
+    def _value_rows(self, grp, it, t, v, h):
+        def entry(title, hint=None, validate=None):
+            r = Adw.EntryRow(title=title, text=v)
+
+            def on(row):
+                txt = row.get_text().strip()
+                self._set_action(it, t, txt, h)
+                ok = True
+                if validate and txt:
+                    try:
+                        validate(txt)
+                    except ValueError:
+                        ok = False
+                (row.remove_css_class if ok else row.add_css_class)("error")
+            r.connect("changed", on)
+            grp.add(r)
+            if hint:
+                grp.add(Adw.ActionRow(subtitle=hint, css_classes=["dim-label"]))
+            return r
+
+        if t == "builtin":
+            opts = [(k, f"{title}") for k, (title, _i, _s) in mx.BUILTINS.items()]
+            grp.add(combo_row("Built-in action", opts, v, lambda nv: self._set_builtin(it, nv, h), search=True))
+        elif t == "key":
+            entry("Key combo", "Keys joined with +, e.g. ctrl+shift+t · super · alt+f4 · f13 · volumeup · print",
+                  lambda s: mx.Action({"key": s}))
+        elif t == "command":
+            entry("Shell command", "Runs with sh in your home folder, e.g. firefox --new-window · nautilus ~/Downloads")
+        elif t == "open":
+            r = entry("URL, file or folder", "e.g. https://example.org · ~/Documents · ~/notes.txt")
+            b = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                           tooltip_text="Choose a file")
+            b.connect("clicked", lambda *_: self._choose_file(it, h))
+            r.add_suffix(b)
+        elif t == "button":
+            grp.add(combo_row("Mouse button", [(k, k.title()) for k in ("left", "right", "middle", "back", "forward")],
+                              v, lambda nv: self._set_action(it, t, nv, h)))
+        elif t == "script":
+            scripts = list_scripts()
+            if scripts:
+                if v and v not in scripts:
+                    scripts.insert(0, v)
+                grp.add(combo_row("Script", [(s, s) for s in scripts], v, lambda nv: self._set_action(it, t, nv, h),
+                                  subtitle=str(mx.SCRIPTS_DIR).replace(str(Path.home()), "~")))
+            else:
+                grp.add(Adw.ActionRow(title="No scripts yet", subtitle="Create one below"))
+            row = Adw.ActionRow(title="Scripts")
+            for label, fn in (("New…", lambda: self._new_script(it, h)),
+                              ("Edit", lambda: v and self._open_path(mx.script_path(v))),
+                              ("Folder", lambda: self._open_path(self._ensure_scripts()))):
+                bb = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+                bb.connect("clicked", lambda _b, f=fn: f())
+                row.add_suffix(bb)
+            grp.add(row)
+        elif t == "app":
+            if self.apps is None:
+                self.apps = list_apps()
+            opts = [(a.get_id().removesuffix(".desktop"), a.get_display_name()) for a in self.apps]
+            if v and v not in [o[0] for o in opts]:
+                opts.insert(0, (v, v))
+            if not v and opts:
+                self._set_app(it, opts[0][0], h, rebuild=False)
+                v = opts[0][0]
+            grp.add(combo_row("App", opts, v, lambda nv: self._set_app(it, nv, h), search=True))
+        elif t == "custom":
+            grp.add(Adw.ActionRow(title="Custom action", subtitle=tval(v), subtitle_selectable=True))
+            grp.add(Adw.ActionRow(subtitle="Combines several things – change it in ring.toml or pick another type.",
+                                  css_classes=["dim-label"]))
+
+    # -- item actions --
+    def _add_item(self, i):
+        self.state["slots"][i] = dict(NEW_ITEM)
+        self.changed(rebuild=("item",))
+
+    def _remove_item(self, i):
+        if sum(1 for s in self.state["slots"] if s) <= 1:
+            self.toast("The ring needs at least one item")
+            return
+        self.state["slots"][i] = None
+        self.changed(rebuild=("item",))
+
+    def _set_icon(self, it, name):
+        it["icon"] = name
+        self.changed(rebuild=("item",))
+
+    def _set_action(self, it, t, v, h, rebuild=False):
+        it["action"] = make_action(t, v, h)
+        if rebuild:     # not while the widget that triggered this is still emitting its signal
+            GLib.idle_add(lambda: (self.changed(rebuild=("item",)), False)[1])
+        else:
+            self.changed()
+
+    def _set_type(self, it, nt, h):
+        default = {"builtin": "lock", "button": "middle", "script": (list_scripts() or [""])[0]}.get(nt, "")
+        if nt == "builtin":
+            self._set_builtin(it, default, h)
+            return
+        it["action"] = make_action(nt, default, h)
+        GLib.idle_add(lambda: (self.changed(rebuild=("item",)), False)[1])
+
+    def _set_builtin(self, it, name, h):
+        it["action"] = make_action("builtin", name, h)
+        if it.get("_auto"):
+            title, icon, _ = mx.BUILTINS[name]
+            it["label"], it["icon"] = title.rstrip("…"), icon
+        GLib.idle_add(lambda: (self.changed(rebuild=("item",)), False)[1])
+
+    def _set_app(self, it, app_id, h, rebuild=True):
+        it["action"] = make_action("app", app_id, h)
+        if it.get("_auto"):
+            info = next((a for a in (self.apps or []) if a.get_id().removesuffix(".desktop") == app_id), None)
+            if info:
+                it["label"] = info.get_display_name()
+                it["icon"] = app_icon_name(info, Gtk.IconTheme.get_for_display(self.get_display()))
+        if rebuild:
+            GLib.idle_add(lambda: (self.changed(rebuild=("item",)), False)[1])
+
+    def _choose_file(self, it, h):
+        dlg = Gtk.FileDialog(title="Choose a file to open")
+
+        def done(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return
+            p = f.get_path() or f.get_uri()
+            self._set_action(it, "open", p.replace(str(Path.home()), "~", 1) if p.startswith(str(Path.home())) else p,
+                             h, rebuild=True)
+        dlg.open(self, None, done)
+
+    def _ensure_scripts(self) -> Path:
+        mx.SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        return mx.SCRIPTS_DIR
+
+    def _new_script(self, it, h):
+        dlg = Adw.AlertDialog(heading="New script", body="The script opens in your text editor afterwards.")
+        ent = Gtk.Entry(placeholder_text="my-script.sh", activates_default=True)
+        dlg.set_extra_child(ent)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("create", "Create")
+        dlg.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("create")
+
+        def resp(_d, r):
+            if r != "create":
+                return
+            name = Path(ent.get_text().strip() or "my-script.sh").name
+            if not name.endswith(".sh") and "." not in name:
+                name += ".sh"
+            p = self._ensure_scripts() / name
+            if p.exists():
+                self.toast(f"{name} already exists – selected it")
+            else:
+                p.write_text(SCRIPT_TEMPLATE.format(name=name))
+                p.chmod(0o755)
+            self._set_action(it, "script", name, h, rebuild=True)
+            if it.get("_auto"):
+                it["label"], it["icon"] = Path(name).stem.replace("-", " ").replace("_", " ").capitalize(), "system-run-symbolic"
+                self.changed(rebuild=("item",))
+            self._open_path(p, text=True)
+        dlg.connect("response", resp)
+        dlg.present(self)
+
+    def _open_path(self, p: Path, text=False):
+        if text:
+            # open scripts in a text editor, not "run" them
+            app = Gio.AppInfo.get_default_for_type("text/plain", False)
+            if app:
+                app.launch([Gio.File.new_for_path(str(p))], None)
+                return
+        Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(str(p)).get_uri(), None)
+
+    def _try_haptic(self, name):
+        if name:
+            subprocess.Popen([sys.executable, str(HERE / "mxctl"), "haptic", "play", name],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # -- layout page --
+    def _page_layout(self):
+        st, lay, lk = self.state, self.state["layout"], self.state["look"]
+        page = Adw.PreferencesPage()
+        g = Adw.PreferencesGroup(title="Positions",
+                                 description="Positions are always mirror-symmetric to the vertical axis "
+                                             "and evenly spaced.")
+        page.add(g)
+        g.add(spin_row("Number of positions", lay["slots"], 2, 12, 1, self._set_slots,
+                       subtitle="Unused positions stay empty"))
+        g.add(combo_row("Shape", [("circle", "Full circle"), ("arc", "Arc")], lay["shape"], self._set_shape))
+        if lay["shape"] == "circle":
+            opts = [("top", "One item at the top"), ("between", "Two items share the top")]
+        else:
+            opts = [("top", "Arc at the top"), ("bottom", "Arc at the bottom")]
+        g.add(combo_row("Orientation", opts, lay["start"], self.setter("layout", "start")))
+        if lay["shape"] == "arc":
+            g.add(spin_row("Arc width", lay["spread"], 30, 330, 5, self.setter("layout", "spread"),
+                           subtitle="Degrees covered by the arc"))
+        g2 = Adw.PreferencesGroup(title="Size &amp; spacing")
+        page.add(g2)
+        g2.add(spin_row("Ring radius", lk["radius"], 50, 400, 5, self.setter("look", "radius"),
+                        subtitle="Distance from the center to the items (px)"))
+        g2.add(spin_row("Item size", lk["item_size"], 20, 160, 2, self.setter("look", "item_size")))
+        g2.add(spin_row("Icon size", lk["icon_size"], 8, 128, 1, self.setter("look", "icon_size")))
+        return page
+
+    def _set_shape(self, v):
+        lay = self.state["layout"]
+        lay["shape"] = v
+        if v == "circle" and lay["start"] == "bottom":
+            lay["start"] = "top"
+        if v == "arc" and lay["start"] == "between":
+            lay["start"] = "top"
+        GLib.idle_add(lambda: (self.changed(rebuild=("layout", "item")), False)[1])
+
+    def _set_slots(self, v):
+        n = int(v)
+        slots = self.state["slots"]
+        if n == len(slots):
+            return
+        if n > len(slots):
+            slots.extend([None] * (n - len(slots)))
+        else:
+            extra = [s for s in slots[n:] if s]
+            kept = slots[:n]
+            free = [k for k in range(n) if kept[k] is None]
+            if len(extra) > len(free):
+                self.toast("Remove some items first – there would not be enough positions")
+                GLib.idle_add(lambda: (self.rebuild("layout"), False)[1])
+                return
+            for s, k in zip(extra, free):
+                kept[k] = s
+            self.state["slots"] = kept
+        self.state["layout"]["slots"] = n
+        self.changed(rebuild=("item",))
+
+    # -- look page --
+    def _page_look(self):
+        lk = self.state["look"]
+        S = lambda k: self.setter("look", k)  # noqa: E731
+        page = Adw.PreferencesPage()
+
+        g = Adw.PreferencesGroup(title="Items")
+        page.add(g)
+        g.add(combo_row("Shape", [("circle", "Circle"), ("rounded", "Rounded square"), ("square", "Square")],
+                        lk["item_shape"], S("item_shape")))
+        g.add(color_row("Item color", lk["item_color"], S("item_color"), lk["item_opacity"], S("item_opacity"),
+                        subtitle="Color and opacity"))
+        g.add(color_row("Icon color", lk["icon_color"], S("icon_color")))
+        acc = switch_row("Selected: system accent color", lk["selected_color"] == "accent",
+                         lambda on: self._set_accent(on))
+        g.add(acc)
+        if lk["selected_color"] != "accent":
+            g.add(color_row("Selected item color", lk["selected_color"], S("selected_color")))
+            g.add(color_row("Selected icon color", lk["selected_icon_color"], S("selected_icon_color")))
+        g.add(spin_row("Selected item grows", lk["selected_scale"], 1, 1.6, 0.05, S("selected_scale"), digits=2))
+
+        g = Adw.PreferencesGroup(title="Background")
+        page.add(g)
+        g.add(switch_row("Background disc", lk["disc"], S("disc")))
+        g.add(color_row("Disc color", lk["disc_color"], S("disc_color"), lk["disc_opacity"], S("disc_opacity"),
+                        subtitle="Color and opacity"))
+        g.add(scale_row("Whole ring opacity", lk["opacity"], S("opacity")))
+
+        g = Adw.PreferencesGroup(title="Connection", description="All items are connected by a line")
+        page.add(g)
+        g.add(combo_row("Style", [("polygon", "Straight lines (polygon)"), ("circle", "Circle line"),
+                                  ("none", "None")], lk["link"], S("link")))
+        g.add(color_row("Line color", lk["link_color"], S("link_color"), lk["link_opacity"], S("link_opacity"),
+                        subtitle="Color and opacity"))
+        g.add(spin_row("Line width", lk["link_width"], 0.5, 10, 0.5, S("link_width"), digits=1))
+        g.add(scale_row("Fill opacity", lk["fill_opacity"], S("fill_opacity"), subtitle="Inside of the polygon"))
+        g.add(switch_row("Show empty positions", lk["empty_slots"], S("empty_slots"),
+                         subtitle="As small markers that are part of the connection"))
+
+        g = Adw.PreferencesGroup(title="Labels")
+        page.add(g)
+        g.add(combo_row("Labels", [("center", "Selected item, in the center"), ("below", "Below every item"),
+                                   ("none", "Hidden")], lk["labels"], S("labels")))
+        g.add(spin_row("Text size", lk["label_size"], 6, 24, 0.5, S("label_size"), digits=1))
+
+        g = Adw.PreferencesGroup(title="Direction line &amp; 3D")
+        page.add(g)
+        g.add(color_row("Direction line", lk["vector_color"], S("vector_color")))
+        g.add(spin_row("Direction line width", lk["vector_width"], 0.5, 12, 0.5, S("vector_width"), digits=1))
+        g.add(spin_row("3D tilt", lk["tilt"], -45, 45, 1, S("tilt"), subtitle="Degrees; 0 = flat"))
+        g.add(spin_row("Perspective", lk["perspective"], 300, 4000, 50, S("perspective"),
+                       subtitle="Smaller = stronger 3D effect"))
+        g.add(switch_row("Center marker", lk["dead_zone_marker"], S("dead_zone_marker"),
+                         subtitle="Dashed circle: releasing inside cancels"))
+        return page
+
+    def _set_accent(self, on):
+        self.state["look"]["selected_color"] = "accent" if on else "#3584e4"
+        GLib.idle_add(lambda: (self.changed(rebuild=("look",)), False)[1])
+
+    # -- behavior page --
+    def _page_behavior(self):
+        st = self.state
+        page = Adw.PreferencesPage()
+        g = Adw.PreferencesGroup(title="Opening the ring")
+        page.add(g)
+        g.add(switch_row("Action ring enabled", st["enabled"], self.gset("enabled")))
+        g.add(combo_row("Button", [(b, b.replace("_", " ").title() + (" (thumb panel)" if b == "haptic" else ""))
+                                   for b in RING_BUTTONS], st["button"], self.gset("button"),
+                        subtitle="Hold it to open the ring"))
+        g.add(spin_row("Delay", st["delay"], 0, 1000, 10, self.gset("delay"),
+                       subtitle="ms to hold before the ring appears (moving shows it at once)"))
+        g.add(spin_row("Center size", st["dead_zone"], 10, 200, 5, self.gset("dead_zone"),
+                       subtitle="Mouse travel before an item is selected"))
+        g.add(spin_row("Pointer reach", st["look"]["reach"], 1.2, 8, 0.1, self.setter("look", "reach"), digits=1,
+                       subtitle="How far the invisible pointer goes, in center sizes"))
+        tap = Adw.EntryRow(title="Short tap (no movement)", text=st["tap"] if isinstance(st["tap"], str) else "")
+        tap.set_tooltip_text('Key combo, "@built-in" like @overview, or none')
+
+        def on_tap(r):
+            st["tap"] = r.get_text().strip() or "none"
+            self.changed()
+        tap.connect("changed", on_tap)
+        g.add(tap)
+        g = Adw.PreferencesGroup(title="Haptic feedback")
+        page.add(g)
+        g.add(combo_row("When the ring opens", HAPTICS, st["open_haptic"] or "", self.gset("open_haptic")))
+        g.add(combo_row("When the selection changes", HAPTICS, st["hover_haptic"] or "", self.gset("hover_haptic")))
+        return page
+
+    # -- preview / apply --
+    def preview_on_screen(self):
+        try:
+            rc = mx.RingConfig(raw_from_state(self.state))
+        except ValueError as e:
+            self.toast(str(e))
+            return
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(0.5)
+            sock.connect(str(mx.RingClient.PATH))
+        except OSError:
+            self.toast("Ring display not reachable – is the GNOME extension enabled?")
+            return
+
+        def send(m):
+            try:
+                sock.sendall((json.dumps(m) + "\n").encode())
+            except OSError:
+                pass
+        send({"cmd": "show", "selected": -1, "look": rc.look, "x": 0, "y": 0, "items": rc.show_items()})
+        filled = [k for k, s in enumerate(rc.slots) if s] or [0]
+        steps = [(rc.angles[k], k) for k in filled]
+        state = {"i": 0}
+
+        def tick():
+            i = state["i"]
+            state["i"] += 1
+            if i >= len(steps) * 8 + 6:
+                send({"cmd": "hide", "activated": -1})
+                sock.close()
+                return False
+            if i >= len(steps) * 8:
+                send({"cmd": "move", "x": 0, "y": 0})
+                send({"cmd": "select", "index": -1})
+                return True
+            ang, k = steps[i // 8]
+            f = min(1, (i % 8 + 1) / 4) * 0.85
+            send({"cmd": "move", "x": math.sin(math.radians(ang)) * f, "y": -math.cos(math.radians(ang)) * f})
+            send({"cmd": "select", "index": k if f > 0.4 else -1})
+            return True
+        GLib.timeout_add(60, tick)
+
+    def apply(self):
+        if self.validate():
+            return
+        self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.ring_path.exists():
+            shutil.copy2(self.ring_path, self.ring_path.with_suffix(".toml.bak"))
+        self.ring_path.write_text(dump_ring(self.state))
+        self.changed(dirty=False)
+        try:
+            p = Gio.Subprocess.new(["systemctl", "--user", "restart", "mxmaster"], Gio.SubprocessFlags.NONE)
+            p.wait_check_async(None, self._done)
+        except GLib.Error as e:
+            self.toast(f"Saved, but the service could not be restarted: {e.message}")
+
+    def _done(self, proc, res):
+        try:
+            proc.wait_check_finish(res)
+            self.toast("Saved – the new ring is active")
+        except GLib.Error:
+            self.toast("Saved, but restarting mxmaster failed (see: journalctl --user -u mxmaster)")
+
+    def _on_close(self, *_):
+        if not self.dirty:
+            return False
+        dlg = Adw.AlertDialog(heading="Save changes?", body="Your ring changes have not been applied yet.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("discard", "Discard")
+        dlg.add_response("save", "Save & apply")
+        dlg.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+        def resp(_d, r):
+            if r == "save":
+                self.apply()
+                if self.dirty:
+                    return
+            if r in ("save", "discard"):
+                self.dirty = False
+                GLib.timeout_add(300 if r == "save" else 0, lambda: (self.close(), False)[1])
+        dlg.connect("response", resp)
+        dlg.present(self)
+        return True
+
+
+def screenshot(win, path, pages):
+    """Development helper: render each page of the window into PNG files and quit."""
+    def render(name, idx):
+        if name:
+            win.stack.set_visible_child_name(name)
+
+        def snap():
+            w, h = win.get_width(), win.get_height()
+            pt = Gtk.WidgetPaintable.new(win)
+            s = Gtk.Snapshot()
+            pt.snapshot(s, w, h)
+            node = s.to_node()
+            tex = win.get_renderer().render_texture(node, Graphene.Rect().init(0, 0, w, h))
+            tex.save_to_png(f"{path}-{name or 'main'}.png")
+            if idx + 1 < len(pages):
+                render(pages[idx + 1], idx + 1)
+            else:
+                win.get_application().quit()
+            return False
+        GLib.timeout_add(500, snap)
+    render(pages[0], 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mxctl-editor", description=__doc__.split("\n\n")[0])
+    ap.add_argument("-c", "--config", default=str(mx.CONFIG_PATH), help="path of config.toml")
+    ap.add_argument("--screenshot", metavar="PREFIX", help=argparse.SUPPRESS)
+    ap.add_argument("--select", type=int, default=0, help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    app = Adw.Application(application_id="local.mxmaster.RingEditor", flags=Gio.ApplicationFlags.NON_UNIQUE)
+
+    def activate(app_):
+        win = Editor(app_, Path(a.config).expanduser())
+        win.present()
+        if a.select:
+            win.select(a.select)
+        if a.screenshot:
+            win.dirty = False
+            GLib.timeout_add(800, lambda: (screenshot(win, a.screenshot, ["item", "layout", "look", "behavior"]),
+                                           False)[1])
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

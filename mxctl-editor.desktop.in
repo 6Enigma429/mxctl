@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MX Master Ring
+Comment=Arrange and style the action ring of the MX Master 4
+Exec=@DIR@/mxctl-editor
+Icon=input-mouse
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=mouse;logitech;mx;ring;haptic;

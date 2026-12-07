@@ -10,7 +10,18 @@ A small daemon that unlocks the extra features of the **Logitech MX Master 4** o
 - **Action ring** (like the one in Logi Options+): hold the haptic thumb button and a radial menu
   appears at the pointer. Move towards an item and release to run it. Each new selection gives a
   haptic tick. The ring is drawn by a small GNOME Shell extension: a tilting 3D disc with a
-  direction vector.
+  direction vector, and all items are connected by a line.
+- **Ring editor** (`mxctl edit`): a GTK app with a live preview.
+  - Place items on 2–12 positions by clicking or dragging.
+  - Choose a full circle or an arc. Positions always stay mirror-symmetric to the vertical axis
+    and evenly spaced.
+  - Change colors, transparency, item and icon size, shapes, labels and the 3D effect.
+- **Actions** for buttons and ring items:
+  - key combos, mouse buttons and shell commands
+  - **your own scripts** from `~/.config/mxmaster/scripts/`
+  - launching apps and opening URLs, files or folders
+  - built-ins: lock screen, suspend, dark mode, night light, do-not-disturb, media keys,
+    screenshots and more
 - **Thumb wheel** remapping (optional)
 - Works over the **Bolt receiver** and over **Bluetooth**, and switches between them automatically
 
@@ -26,7 +37,7 @@ It needs only Python ≥ 3.11 from the standard library, with no other dependenc
 ```sh
 git clone https://github.com/6Enigma429/Maus.git ~/mxmaster
 cd ~/mxmaster
-./install.sh          # udev rule (sudo), systemd user service, GNOME extension, ~/.local/bin/mxctl
+./install.sh          # udev rule (sudo), systemd user service, GNOME extension, mxctl + editor
 mxctl info            # should show your mouse, battery, buttons and haptics
 systemctl --user enable --now mxmaster
 ```
@@ -47,6 +58,7 @@ mxctl haptic play HAPPY_ALERT    play one
 mxctl haptic level 60            set the strength (0 = off)
 mxctl haptic demo                play all of them
 mxctl run [-c CONFIG]            run the daemon (normally done by the systemd service)
+mxctl edit                       open the graphical ring editor ("MX Master Ring" in the app menu)
 mxctl init-config [--force]      write the example config
 ```
 
@@ -54,29 +66,57 @@ mxctl init-config [--force]      write the example config
 
 ## Configuration
 
-`~/.config/mxmaster/config.toml` is created on first start. The file has comments that explain
-every option. After editing it, run `systemctl --user restart mxmaster`.
+Everything lives in `~/.config/mxmaster/` and is created on first start:
+
+| File | Contents |
+|---|---|
+| `config.toml` | Device, buttons, gestures and thumb wheel. Has comments that explain every option. |
+| `ring.toml` | The action ring. Easiest to change with `mxctl edit`, which also restarts the service. |
+| `scripts/` | Your own scripts, selectable as actions. |
+
+After editing a file by hand, run `systemctl --user restart mxmaster`.
 
 ```toml
+# config.toml
 [buttons.gesture]            # hold the gesture button and move
-tap   = "super"
-left  = "super+page_up"
-right = "super+page_down"
+tap   = "@overview"
+left  = "@workspace-left"
+right = "@workspace-right"
 
-[ring]
-button = "haptic"            # the haptic thumb panel opens the ring
+[buttons.back]
+press = { script = "backup.sh", haptic = "HAPPY_ALERT" }
+```
+
+```toml
+# ring.toml
+[ring.layout]
+slots = 6                    # positions, mirror-symmetric to the vertical axis
+shape = "arc"                # circle | arc
+start = "top"
 
 [[ring.items]]
-label  = "Terminal"
-icon   = "utilities-terminal-symbolic"
-action = { command = "ptyxis --new-window" }
+slot   = 0
+label  = "Lock"
+icon   = "system-lock-screen-symbolic"
+action = "@lock"
 ```
+
+An action can be any of the following:
+
+| Form | Example |
+|---|---|
+| Key combo | `"ctrl+shift+t"` |
+| Built-in action | `"@lock"`, `"@dark-mode"`, `"@play-pause"` |
+| Table with fields | `{ key = …, button = …, command = …, script = …, app = …, open = …, haptic = …, scroll = … }` |
+
+`mxctl edit` and the comments in `config.toml` list all built-in actions.
 
 ## How it works
 
 | Part | What it does |
 |---|---|
 | `mxctl` | HID++ 2.0 client. It diverts buttons via `REPROG_CONTROLS_V4` (0x1B04), reads raw XY for gestures, plays haptics via 0x19B0 and diverts the thumb wheel via 0x2150. Input is injected via uinput. |
+| `mxctl-editor` | GTK 4 / libadwaita editor for `ring.toml`. It reuses the parsing code from `mxctl` and can show the ring on screen for a quick check. |
 | `gnome-extension/` | Listens on `$XDG_RUNTIME_DIR/mxctl-ring.sock` for JSON lines and draws the ring with St/Clutter. `ring.js` is hot-reloaded when it changes, so you don't have to log out. |
 | `70-mxmaster.rules` | Gives the logged-in user access to Logitech hidraw nodes and `/dev/uinput` (`uaccess`). |
 
