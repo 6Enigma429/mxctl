@@ -48,7 +48,7 @@ class RingView {
             iconColor: col(look.icon_color, '#f2f2f2'),
             selBg: look.sel_bg && look.sel_bg !== 'accent' ? col(look.sel_bg, null) : null,
             selIcon: col(look.sel_icon, '#ffffff'),
-            link: pick(look.link, ['polygon', 'circle', 'none']),
+            link: pick(look.link, ['polygon', 'all', 'circle', 'none']),
             linkRgba: toRgba(look.link_color, [1, 1, 1, 0.35]),
             fillRgba: toRgba(look.fill_color, [1, 1, 1, 0.06]),
             linkWidth: num(look.link_width, 2, 0.5, 20),
@@ -57,6 +57,10 @@ class RingView {
             labelSize: num(look.label_size, 10.5, 6, 30),
             empty: look.empty !== false,
             deadMark: look.deadzone !== false,
+            dzStyle: pick(look.dz_style, ['dashed', 'dotted', 'solid']),
+            dzLine: toRgba(look.dz_line, [1, 1, 1, 0.2]),
+            dzFill: toRgba(look.dz_fill, [1, 1, 1, 0.03]),
+            dzWidth: num(look.dz_width, 1, 0.5, 10),
         };
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         const px = this.px = v => Math.round(v * scale);
@@ -83,25 +87,51 @@ class RingView {
             }));
         }
         const dz = this.dz = L.dead * L.radius;
-        if (L.deadMark && dz > 4) {
-            plate.add_child(new St.Widget({
-                style_class: 'mxring-deadzone', width: px(2 * dz), height: px(2 * dz),
-                x: px(c - dz), y: px(c - dz), style: `border-radius: ${dz}px;`,
-            }));
+        // center marker = neutral zone (releasing inside cancels)
+        if (L.deadMark && dz > 2) {
+            const m = new St.DrawingArea({width: px(2 * dz + 2 * L.dzWidth + 4), height: px(2 * dz + 2 * L.dzWidth + 4),
+                x: px(c - dz - L.dzWidth - 2), y: px(c - dz - L.dzWidth - 2)});
+            m.connect('repaint', a => {
+                const cr = a.get_context();
+                const [w] = a.get_surface_size();
+                cr.arc(w / 2, w / 2, px(dz), 0, 2 * Math.PI);
+                cr.setSourceRGBA(...L.dzFill);
+                cr.fillPreserve();
+                const lw = px(L.dzWidth);
+                if (L.dzStyle === 'dashed')
+                    cr.setDash([lw * 4, lw * 4], 0);
+                else if (L.dzStyle === 'dotted')
+                    cr.setDash([0.01, lw * 3], 0);
+                cr.setLineCap(1);   // ROUND, makes the dots round
+                cr.setSourceRGBA(...L.dzLine);
+                cr.setLineWidth(lw);
+                cr.stroke();
+                cr.$dispose();
+            });
+            plate.add_child(m);
         }
 
-        // connection through all shown positions (polygon / circle line)
+        // connection: neighbors (polygon), every point to every other (all), circle line
         const shown = items.map((it, i) => i).filter(i => !items[i].empty || L.empty);
         if (L.link !== 'none' && shown.length >= 2) {
             const area = new St.DrawingArea({width: px(size), height: px(size)});
             area.connect('repaint', a => {
                 const cr = a.get_context();
-                if (L.link === 'polygon') {
-                    shown.forEach((i, k) => (k ? cr.lineTo(px(pos[i][0]), px(pos[i][1])) : cr.moveTo(px(pos[i][0]), px(pos[i][1]))));
+                const P = i => [px(pos[i][0]), px(pos[i][1])];
+                if (L.link === 'polygon' || L.link === 'all') {
+                    shown.forEach((i, k) => (k ? cr.lineTo(...P(i)) : cr.moveTo(...P(i))));
                     if (L.closed && shown.length >= 3) {
                         cr.closePath();
                         cr.setSourceRGBA(...L.fillRgba);
                         cr.fillPreserve();
+                    }
+                    if (L.link === 'all') {
+                        for (let a = 0; a < shown.length; a++) {
+                            for (let b = a + 2; b < shown.length; b++) {
+                                cr.moveTo(...P(shown[a]));
+                                cr.lineTo(...P(shown[b]));
+                            }
+                        }
                     }
                 } else if (L.closed) {
                     cr.arc(px(c), px(c), px(L.radius), 0, 2 * Math.PI);

@@ -649,11 +649,13 @@ LOOK_DEFAULTS = {
     "link": "polygon", "link_color": "#ffffff", "link_opacity": 0.35, "link_width": 2.0, "fill_opacity": 0.06,
     "vector_color": "#ff3b30", "vector_width": 3.0,
     "labels": "center", "label_size": 10.5,
-    "empty_slots": True, "dead_zone_marker": True,
+    "empty_slots": True,
+    "dead_zone_marker": True, "dead_zone_style": "dashed", "dead_zone_color": "#ffffff",
+    "dead_zone_opacity": 0.2, "dead_zone_fill_opacity": 0.03, "dead_zone_width": 1.0,
     "tilt": 18.0, "perspective": 900.0, "reach": 3.0,
 }
-LOOK_CHOICES = {"item_shape": ("circle", "rounded", "square"), "link": ("polygon", "circle", "none"),
-                "labels": ("center", "below", "none")}
+LOOK_CHOICES = {"item_shape": ("circle", "rounded", "square"), "link": ("polygon", "all", "circle", "none"),
+                "labels": ("center", "below", "none"), "dead_zone_style": ("dashed", "dotted", "solid")}
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
@@ -736,6 +738,9 @@ class RingConfig:
             "color": lk["vector_color"], "width": lk["vector_width"],
             "labels": lk["labels"], "label_size": lk["label_size"],
             "empty": lk["empty_slots"], "deadzone": lk["dead_zone_marker"],
+            "dz_style": lk["dead_zone_style"], "dz_width": lk["dead_zone_width"],
+            "dz_line": css_rgba(lk["dead_zone_color"], lk["dead_zone_opacity"]),
+            "dz_fill": css_rgba(lk["dead_zone_color"], lk["dead_zone_fill_opacity"]),
             "tilt": lk["tilt"], "perspective": lk["perspective"], "dead": 1 / self.reach,
         }
 
@@ -1345,7 +1350,7 @@ item_opacity = 0.95
 icon_color = "#f2f2f2"
 selected_color = "accent"  # "accent" = system accent color, or "#rrggbb"
 selected_icon_color = "#ffffff"
-link = "polygon"           # how the items are connected: polygon | circle | none
+link = "polygon"           # connection: polygon (neighbors) | all (every point to every other) | circle | none
 link_color = "#ffffff"
 link_opacity = 0.35
 link_width = 2.0
@@ -1355,10 +1360,16 @@ vector_width = 3.0
 labels = "center"          # center | below | none
 label_size = 10.5
 empty_slots = true         # show empty positions as small markers
-dead_zone_marker = true
+dead_zone_marker = true    # center marker = neutral zone: releasing inside it cancels
+dead_zone_style = "dashed" # dashed | dotted | solid
+dead_zone_color = "#ffffff"
+dead_zone_opacity = 0.2    # line
+dead_zone_fill_opacity = 0.03
+dead_zone_width = 1.0
 tilt = 18.0                # max. tilt of the 3D disc in degrees (negative = reversed, 0 = flat)
 perspective = 900.0        # viewing distance for the 3D effect (smaller = stronger)
-reach = 3.0                # how far the invisible pointer reaches (in dead_zones)
+reach = 3.0                # how far the invisible pointer reaches, in dead_zones
+                           # (also sets the marker size: marker radius = radius / reach)
 
 # Items: slot 0 is the first position (top, or left end of an arc), counting clockwise.
 # icon = name of an icon from the icon theme (the editor has a picker)
