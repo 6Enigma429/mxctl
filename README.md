@@ -53,6 +53,42 @@ After the first install, log out and back in once so GNOME Shell picks up the ex
 gnome-extensions enable mxctl-ring@mxmaster.local
 ```
 
+## Connecting the mouse via Bluetooth (no receiver needed)
+
+mxctl works the same over Bluetooth and over the Bolt receiver. When the mouse moves from one
+connection to the other, the daemon follows it automatically.
+
+1. Make sure Bluetooth is on:
+
+   ```sh
+   sudo systemctl enable --now bluetooth
+   rfkill unblock bluetooth
+   ```
+
+2. On the mouse, press the **Easy-Switch button** (underneath) to pick a free channel. Then hold
+   it for about 3 seconds until the channel LED **blinks fast**. The mouse is now in pairing mode.
+
+3. Pair it in **Settings → Bluetooth** by clicking "MX Master 4". If that fails with an
+   authentication error, pair it in a terminal instead. The `NoInputNoOutput` agent is the part
+   that matters, because the mouse cannot confirm a PIN:
+
+   ```text
+   bluetoothctl
+   agent NoInputNoOutput
+   default-agent
+   scan on                  # wait until "MX Master 4" shows up, note its address
+   pair  XX:XX:XX:XX:XX:XX
+   trust XX:XX:XX:XX:XX:XX
+   connect XX:XX:XX:XX:XX:XX
+   scan off
+   quit
+   ```
+
+4. Check it: `mxctl info` should now say `Connection: Bluetooth`. The udev rule from `install.sh`
+   already covers Bluetooth devices, so no extra setup is needed.
+
+To go back to the receiver, press the Easy-Switch button to select the receiver's channel.
+
 ## Usage
 
 ```text
