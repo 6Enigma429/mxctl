@@ -40,8 +40,8 @@ It needs only Python ≥ 3.11 from the standard library, with no other dependenc
 ## Install
 
 ```sh
-git clone https://github.com/6Enigma429/Maus.git ~/mxmaster
-cd ~/mxmaster
+git clone https://github.com/6Enigma429/mxctl.git
+cd mxctl
 ./install.sh          # udev rule (sudo), systemd user service, GNOME extension, mxctl + editor
 mxctl info            # should show your mouse, battery, buttons and haptics
 systemctl --user enable --now mxmaster
