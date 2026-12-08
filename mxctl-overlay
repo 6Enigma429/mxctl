@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""mxctl-overlay – draws the mxctl action ring on Wayland desktops with layer-shell support
+(KDE Plasma, Hyprland, Sway, …).  EXPERIMENTAL.
+
+On GNOME the ring is drawn by the shell extension in gnome-extension/ instead; this program
+exits there by itself. It listens on the same socket as the extension
+($XDG_RUNTIME_DIR/mxctl-ring.sock) and understands the same JSON lines:
+  {"cmd":"show","items":[…],"selected":n,"look":{…},"x":…,"y":…}
+  {"cmd":"select","index":n}  {"cmd":"move","x":…,"y":…}  {"cmd":"hide","activated":n}
+
+Needs: GTK 4, PyGObject, pycairo and gtk4-layer-shell
+(Debian/Ubuntu: gir1.2-gtk4layershell-1.0 · Arch: gtk4-layer-shell · Fedora: gtk4-layer-shell).
+
+Limitation: Wayland does not tell normal programs where the pointer is, so the ring appears
+in the middle of the active screen instead of at the pointer.
+"""
+import ctypes.util
+import json
+import math
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+def _preload_layer_shell():
+    """gtk4-layer-shell must be loaded before libwayland-client – re-exec once with LD_PRELOAD."""
+    if "--render" in sys.argv or os.environ.get("MXCTL_OVERLAY_PRELOADED"):
+        return
+    lib = ctypes.util.find_library("gtk4-layer-shell")
+    if not lib:
+        return
+    env = dict(os.environ, MXCTL_OVERLAY_PRELOADED="1",
+               LD_PRELOAD=" ".join(x for x in (lib, os.environ.get("LD_PRELOAD", "")) if x))
+    os.execve(sys.executable, [sys.executable] + sys.argv, env)
+
+
+_preload_layer_shell()
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
+
+try:
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+except (ValueError, ImportError):
+    LayerShell = None
+
+SOCK = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "mxctl-ring.sock"
+FALLBACK_ACCENT = (0.21, 0.52, 0.89)
+PAD = 16
+
+
+def log(*a):
+    print("mxctl-overlay:", *a, file=sys.stderr, flush=True)
+
+
+def parse_color(css, fallback):
+    """'rgba(r, g, b, a)' / 'rgb(…)' / '#rrggbb' → (r, g, b, a) in 0..1"""
+    if isinstance(css, str):
+        s = css.strip()
+        if s.startswith(("rgba(", "rgb(")) and s.endswith(")"):
+            try:
+                p = [float(v) for v in s[s.index("(") + 1:-1].split(",")]
+                if len(p) >= 3:
+                    return (p[0] / 255, p[1] / 255, p[2] / 255, p[3] if len(p) > 3 else 1.0)
+            except ValueError:
+                pass
+        if len(s) == 7 and s.startswith("#"):
+            try:
+                v = int(s[1:], 16)
+                return ((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255, 1.0)
+            except ValueError:
+                pass
+    return fallback
+
+
+def system_accent():
+    """KDE accent color from kdeglobals, else a neutral blue."""
+    try:
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kdeglobals"
+        for line in cfg.read_text(errors="replace").splitlines():
+            if line.startswith("AccentColor="):
+                r, g, b = (int(v) for v in line.split("=", 1)[1].split(",")[:3])
+                return (r / 255, g / 255, b / 255)
+    except (OSError, ValueError):
+        pass
+    return FALLBACK_ACCENT
+
+
+def num(v, d, lo, hi):
+    return min(hi, max(lo, v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else d
+
+
+class Look:
+    """The look dict sent by mxctl (RingConfig.look), checked and converted for drawing."""
+
+    def __init__(self, lk: dict):
+        pick = lambda v, opts: v if v in opts else opts[0]  # noqa: E731
+        self.radius = num(lk.get("radius"), 135, 40, 600)
+        self.item = num(lk.get("item"), 56, 16, 200)
+        self.icon = num(lk.get("icon"), round(self.item * 0.42), 8, 160)
+        self.shape = pick(lk.get("shape"), ["circle", "rounded", "square"])
+        self.sel_scale = num(lk.get("sel_scale"), 1.15, 1, 2)
+        self.opacity = num(lk.get("opacity"), 1, 0.05, 1)
+        self.tilt = num(lk.get("tilt"), 18, -60, 60)
+        self.persp = num(lk.get("perspective"), 900, 200, 10000)
+        self.width = num(lk.get("width"), 3, 0.5, 20)
+        self.dead = num(lk.get("dead"), 1 / 3, 0, 1)
+        self.color = parse_color(lk.get("color"), (1, 0.23, 0.19, 1))
+        self.disc = None if lk.get("disc") is None and "disc" in lk else parse_color(lk.get("disc"), (0.09, 0.09, 0.11, 0.55))
+        self.item_bg = parse_color(lk.get("item_bg"), (0.2, 0.2, 0.23, 0.95))
+        self.icon_color = parse_color(lk.get("icon_color"), (0.95, 0.95, 0.95, 1))
+        sel = lk.get("sel_bg")
+        self.sel_bg = (*system_accent(), 1.0) if sel in (None, "accent") else parse_color(sel, (*FALLBACK_ACCENT, 1))
+        self.sel_icon = parse_color(lk.get("sel_icon"), (1, 1, 1, 1))
+        self.link = pick(lk.get("link"), ["polygon", "all", "circle", "none"])
+        self.link_color = parse_color(lk.get("link_color"), (1, 1, 1, 0.35))
+        self.fill_color = parse_color(lk.get("fill_color"), (1, 1, 1, 0.06))
+        self.link_width = num(lk.get("link_width"), 2, 0.5, 20)
+        self.closed = lk.get("closed") is not False
+        self.labels = pick(lk.get("labels"), ["center", "below", "none"])
+        self.label_size = num(lk.get("label_size"), 10.5, 6, 30)
+        self.empty = lk.get("empty") is not False
+        self.deadzone = lk.get("deadzone") is not False
+        self.dz_style = pick(lk.get("dz_style"), ["dashed", "dotted", "solid"])
+        self.dz_line = parse_color(lk.get("dz_line"), (1, 1, 1, 0.2))
+        self.dz_fill = parse_color(lk.get("dz_fill"), (1, 1, 1, 0.03))
+        self.dz_width = num(lk.get("dz_width"), 1, 0.5, 10)
+        self.pages = int(num(lk.get("pages"), 1, 1, 10))
+        self.page = int(num(lk.get("page"), 0, 0, 9))
+        self.page_name = lk.get("page_name") if isinstance(lk.get("page_name"), str) else ""
+        self.switch = int(math.copysign(1, lk["switch"])) if num(lk.get("switch"), 0, -1, 1) else 0
+
+
+def shape_path(cr, x, y, d, shape):
+    r = {"circle": d / 2, "rounded": d * 0.28, "square": d * 0.1}[shape]
+    x0, y0 = x - d / 2, y - d / 2
+    cr.new_sub_path()
+    cr.arc(x0 + d - r, y0 + r, r, -math.pi / 2, 0)
+    cr.arc(x0 + d - r, y0 + d - r, r, 0, math.pi / 2)
+    cr.arc(x0 + r, y0 + d - r, r, math.pi / 2, math.pi)
+    cr.arc(x0 + r, y0 + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+def pill_text(cr, text, x, y, size, alpha=1.0, bold=True):
+    cr.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL,
+                        cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+    cr.set_font_size(size * 4 / 3)          # pt → px
+    ext = cr.text_extents(text)
+    h = size * 2.4
+    w = max(h, ext.x_advance + size * 1.6)
+    r = h / 2
+    cr.new_sub_path()
+    cr.arc(x + w / 2 - r, y, r, -math.pi / 2, math.pi / 2)
+    cr.arc(x - w / 2 + r, y, r, math.pi / 2, 1.5 * math.pi)
+    cr.close_path()
+    cr.set_source_rgba(0, 0, 0, 0.55 * alpha)
+    cr.fill()
+    cr.set_source_rgba(1, 1, 1, alpha)
+    cr.move_to(x - ext.x_advance / 2, y - ext.y_bearing - ext.height / 2)
+    cr.show_text(text)
+
+
+class RingView(Gtk.Widget):
+    """Draws one ring; all coordinates in logical pixels around the widget center."""
+
+    def __init__(self):
+        super().__init__()
+        self.items, self.L = [], Look({})
+        self.sel, self.vx, self.vy = -1, 0.0, 0.0
+        self.tilt_now = [0.0, 0.0]
+        self.scales = []                   # current scale per item (selection animation)
+        self.anim = None                   # ("open"|"switch"|"hide", t0)
+        self.visible_ring = False
+        self.on_hidden = None
+        self._tick = 0
+
+    # -- protocol --
+    def show_ring(self, items, sel, look, x, y):
+        self.items = [i for i in items if isinstance(i, dict)]
+        self.L = Look(look if isinstance(look, dict) else {})
+        n = len(self.items)
+        self.sel = sel if isinstance(sel, int) and 0 <= sel < n and not self.items[sel].get("empty") else -1
+        self.scales = [self.L.sel_scale if k == self.sel else 1.0 for k in range(n)]
+        self.vx, self.vy = self._clamp(x, y)
+        if self.L.switch and self.visible_ring:
+            self.tilt_now = [self.vx, self.vy]          # page change: keep the current tilt
+            self.anim = ("switch", time.monotonic())
+        else:
+            self.tilt_now = [0.0, 0.0]
+            self.anim = ("open", time.monotonic())
+        self.visible_ring = True
+        self._kick()
+
+    def select(self, index):
+        n = len(self.items)
+        self.sel = index if isinstance(index, int) and 0 <= index < n and not self.items[index].get("empty") else -1
+        self._kick()
+
+    def move(self, x, y):
+        self.vx, self.vy = self._clamp(x, y)
+        self._kick()
+
+    def hide_ring(self, activated=-1):
+        if not self.visible_ring:
+            return
+        self.anim = ("hide", time.monotonic())
+        self._kick()
+
+    @staticmethod
+    def _clamp(x, y):
+        x = num(x, 0.0, -5, 5)
+        y = num(y, 0.0, -5, 5)
+        m = math.hypot(x, y)
+        return (x / m, y / m) if m > 1 else (x, y)
+
+    # -- animation --
+    def _kick(self):
+        if not self._tick:
+            self._tick = self.add_tick_callback(self._step)
+        self.queue_draw()
+
+    def _step(self, _w, _clock):
+        busy = False
+        tx, ty = self.vx, self.vy
+        nx, ny = self.tilt_now
+        nx += (tx - nx) * 0.35
+        ny += (ty - ny) * 0.35
+        if abs(tx - nx) < 0.002 and abs(ty - ny) < 0.002:
+            nx, ny = tx, ty
+        else:
+            busy = True
+        self.tilt_now = [nx, ny]
+        for k, s in enumerate(self.scales):
+            target = self.L.sel_scale if k == self.sel else 1.0
+            s += (target - s) * 0.4
+            if abs(target - s) < 0.003:
+                s = target
+            else:
+                busy = True
+            self.scales[k] = s
+        if self.anim:
+            kind, t0 = self.anim
+            if time.monotonic() - t0 >= {"open": 0.12, "switch": 0.14, "hide": 0.16}[kind]:
+                self.anim = None
+                if kind == "hide":
+                    self.visible_ring = False
+                    if self.on_hidden:
+                        self.on_hidden()
+            else:
+                busy = True
+        self.queue_draw()
+        if not busy:
+            self._tick = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def _anim_state(self):
+        """(opacity factor, scale, y offset) of the whole ring right now."""
+        if not self.anim:
+            return 1.0, 1.0, 0.0
+        kind, t0 = self.anim
+        if kind == "open":
+            p = min(1, (time.monotonic() - t0) / 0.12)
+            e = 1 - (1 - p) ** 2
+            return e, 0.85 + 0.15 * e, 0.0
+        if kind == "switch":
+            p = min(1, (time.monotonic() - t0) / 0.14)
+            e = 1 - (1 - p) ** 2
+            return 0.43 + 0.57 * e, 1.0, self.L.switch * 18 * (1 - e)
+        p = min(1, (time.monotonic() - t0) / 0.16)
+        return 1 - p * p, 1 + 0.04 * p, 0.0
+
+    # -- drawing --
+    def do_snapshot(self, snap):
+        if self.visible_ring:
+            self.draw(snap, self.get_width(), self.get_height())
+
+    def draw(self, snap, w, h):
+        L, items = self.L, self.items
+        cx, cy = w / 2, h / 2
+        op, sc, dy = self._anim_state()
+        R, n = L.radius, len(items)
+        ang = [math.radians(it["angle"]) if isinstance(it.get("angle"), (int, float)) else 2 * math.pi * k / max(n, 1)
+               for k, it in enumerate(items)]
+        pos = [(cx + R * math.sin(a), cy - R * math.cos(a)) for a in ang]
+        below = L.label_size * 2.4 + 6 if L.labels == "below" else 0
+        half = R + L.item * L.sel_scale / 2 + PAD + below
+        bounds = Graphene.Rect().init(cx - half, cy - half, 2 * half, 2 * half)
+
+        snap.save()
+        snap.translate(Graphene.Point().init(cx, cy + dy))
+        snap.perspective(L.persp)
+        tx, ty = self.tilt_now
+        snap.rotate_3d(-ty * L.tilt, Graphene.vec3_x_axis())
+        snap.rotate_3d(tx * L.tilt, Graphene.vec3_y_axis())
+        snap.scale(sc, sc)
+        snap.translate(Graphene.Point().init(-cx, -cy))
+        snap.push_opacity(op * L.opacity)
+
+        cr = snap.append_cairo(bounds)
+        self._draw_base(cr, cx, cy, pos, ang)
+        del cr
+
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        scale_factor = max(1, self.get_scale_factor())
+        for k, it in enumerate(items):
+            icon = it.get("icon")
+            if it.get("empty") or not isinstance(icon, str) or not icon:
+                continue
+            s = self.scales[k] if k < len(self.scales) else 1
+            size = L.icon * s
+            pt = theme.lookup_icon(icon, None, max(8, int(size)), scale_factor, Gtk.TextDirection.NONE, 0)
+            col = L.sel_icon if k == self.sel else L.icon_color
+            c = Gdk.RGBA()
+            c.red, c.green, c.blue, c.alpha = col
+            x, y = pos[k]
+            snap.save()
+            snap.translate(Graphene.Point().init(x - size / 2, y - size / 2))
+            pt.snapshot_symbolic(snap, size, size, [c])
+            snap.restore()
+
+        cr = snap.append_cairo(bounds)
+        self._draw_top(cr, cx, cy, pos)
+        del cr
+        snap.pop()
+        snap.restore()
+
+    def _draw_base(self, cr, cx, cy, pos, ang):
+        L, items = self.L, self.items
+        R = L.radius
+        if L.disc:
+            cr.arc(cx, cy, R + L.item / 2 + PAD, 0, 2 * math.pi)
+            cr.set_source_rgba(*L.disc)
+            cr.fill()
+        dz = L.dead * R
+        if L.deadzone and dz > 2:
+            cr.arc(cx, cy, dz, 0, 2 * math.pi)
+            cr.set_source_rgba(*L.dz_fill)
+            cr.fill_preserve()
+            lw = L.dz_width
+            if L.dz_style == "dashed":
+                cr.set_dash([lw * 4, lw * 4])
+            elif L.dz_style == "dotted":
+                cr.set_dash([0.01, lw * 3])
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_source_rgba(*L.dz_line)
+            cr.set_line_width(lw)
+            cr.stroke()
+            cr.set_dash([])
+
+        shown = [k for k, it in enumerate(items) if not it.get("empty") or L.empty]
+        if L.link != "none" and len(shown) >= 2:
+            if L.link in ("polygon", "all"):
+                for j, k in enumerate(shown):
+                    (cr.line_to if j else cr.move_to)(*pos[k])
+                if L.closed and len(shown) >= 3:
+                    cr.close_path()
+                    cr.set_source_rgba(*L.fill_color)
+                    cr.fill_preserve()
+                if L.link == "all":
+                    for a in range(len(shown)):
+                        for b in range(a + 2, len(shown)):
+                            cr.move_to(*pos[shown[a]])
+                            cr.line_to(*pos[shown[b]])
+            elif L.closed:
+                cr.arc(cx, cy, R, 0, 2 * math.pi)
+            else:
+                a0 = acc = ang[shown[0]]
+                for j in range(1, len(shown)):
+                    acc += (ang[shown[j]] - ang[shown[j - 1]]) % (2 * math.pi)
+                cr.arc(cx, cy, R, a0 - math.pi / 2, acc - math.pi / 2)
+            cr.set_source_rgba(*L.link_color)
+            cr.set_line_width(L.link_width)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.stroke()
+
+        for k, it in enumerate(items):
+            x, y = pos[k]
+            if it.get("empty"):
+                if L.empty:
+                    e = max(8, L.item * 0.3)
+                    shape_path(cr, x, y, e, "circle" if L.shape == "circle" else "rounded")
+                    cr.set_source_rgba(1, 1, 1, 0.05)
+                    cr.fill_preserve()
+                    cr.set_dash([2, 2])
+                    cr.set_line_width(1)
+                    cr.set_source_rgba(1, 1, 1, 0.35)
+                    cr.stroke()
+                    cr.set_dash([])
+                continue
+            s = self.scales[k] if k < len(self.scales) else 1
+            shape_path(cr, x, y, L.item * s, L.shape)
+            cr.set_source_rgba(*(L.sel_bg if k == self.sel else L.item_bg))
+            cr.fill()
+            if not it.get("icon"):        # no icon: short text instead
+                pill_text(cr, str(it.get("label", ""))[:8], x, y, L.label_size * 0.9, bold=True)
+
+    def _draw_top(self, cr, cx, cy, pos):
+        L, R = self.L, self.L.radius
+        dz = L.dead * R
+        # page dots above the center
+        if L.pages > 1:
+            D, G = 7, 7
+            wdots = L.pages * D + (L.pages - 1) * G
+            r, g, b, _a = L.link_color
+            for k in range(L.pages):
+                cr.arc(cx - wdots / 2 + D / 2 + k * (D + G), cy - dz - 10 - D / 2, D / 2, 0, 2 * math.pi)
+                cr.set_source_rgba(r, g, b, 0.95 if k == L.page else 0.3)
+                cr.fill()
+        # direction vector
+        x, y = self.vx * R, self.vy * R
+        if math.hypot(x, y) > 2:
+            cr.set_source_rgba(*L.color)
+            cr.set_line_width(L.width)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.move_to(cx, cy)
+            cr.line_to(cx + x, cy + y)
+            cr.stroke()
+            cr.arc(cx + x, cy + y, L.width * 1.6, 0, 2 * math.pi)
+            cr.fill()
+        cr.set_source_rgba(*L.color)
+        cr.arc(cx, cy, L.width * 1.28, 0, 2 * math.pi)
+        cr.fill()
+        # labels
+        if L.labels == "below":
+            for k, it in enumerate(self.items):
+                if it.get("empty") or not it.get("label"):
+                    continue
+                px, py = pos[k]
+                pill_text(cr, str(it["label"]), px, py + L.item * L.sel_scale / 2 + L.label_size * 1.4,
+                          L.label_size, alpha=1.0 if k == self.sel else 0.8, bold=k == self.sel)
+        text = ""
+        if L.labels == "center" and self.sel >= 0:
+            text = str(self.items[self.sel].get("label", ""))
+        elif self.sel < 0 and L.pages > 1:
+            text = L.page_name
+        if text:
+            pill_text(cr, text, cx, cy + dz + 6 + L.label_size * 1.45, L.label_size)
+
+
+class Overlay:
+    def __init__(self):
+        self.view = RingView()
+        self.win = Gtk.Window(decorated=False, title="mxctl ring")
+        css = Gtk.CssProvider()
+        css.load_from_string("window.mxctl-ring { background: transparent; }")
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.win.add_css_class("mxctl-ring")
+        LayerShell.init_for_window(self.win)
+        LayerShell.set_namespace(self.win, "mxctl-ring")
+        LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self.win, edge, True)
+        LayerShell.set_exclusive_zone(self.win, -1)
+        LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.NONE)
+        self.win.set_child(self.view)
+        self.win.connect("realize", self._passthrough)
+        self.view.on_hidden = lambda: self.win.set_visible(False)
+        self.conns = {}
+
+    def _passthrough(self, win):
+        # never take clicks: the ring only shows, the mouse keeps working underneath
+        surf = win.get_surface()
+        if surf:
+            surf.set_input_region(cairo.Region())
+
+    def handle(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "show":
+            if not self.win.get_visible():
+                self.win.set_visible(True)
+                self._passthrough(self.win)
+            self.view.show_ring(msg.get("items") or [], msg.get("selected", -1), msg.get("look") or {},
+                                msg.get("x", 0), msg.get("y", 0))
+        elif cmd == "select":
+            self.view.select(msg.get("index", -1))
+        elif cmd == "move":
+            self.view.move(msg.get("x", 0), msg.get("y", 0))
+        elif cmd == "hide":
+            self.view.hide_ring(msg.get("activated", -1))
+
+    # -- socket (same protocol as the GNOME extension) --
+    def listen(self):
+        if SOCK.exists():
+            try:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.settimeout(0.3)
+                probe.connect(str(SOCK))
+                probe.close()
+                log(f"{SOCK} is already served (GNOME extension or another overlay) – nothing to do")
+                return False
+            except OSError:
+                SOCK.unlink(missing_ok=True)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.srv.bind(str(SOCK))
+        os.chmod(SOCK, 0o600)
+        self.srv.listen(4)
+        self.srv.setblocking(False)
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, self.srv.fileno(), GLib.IOCondition.IN, self._accept)
+        return True
+
+    def _accept(self, *_):
+        try:
+            conn, _addr = self.srv.accept()
+        except OSError:
+            return GLib.SOURCE_CONTINUE
+        conn.setblocking(False)
+        self.conns[conn.fileno()] = [conn, b""]
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, conn.fileno(),
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self._read)
+        return GLib.SOURCE_CONTINUE
+
+    def _read(self, fd, cond):
+        entry = self.conns.get(fd)
+        if not entry:
+            return GLib.SOURCE_REMOVE
+        conn = entry[0]
+        try:
+            data = conn.recv(65536)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError:
+            data = b""
+        if not data:                        # daemon gone: never leave a ring on screen
+            conn.close()
+            del self.conns[fd]
+            self.view.hide_ring()
+            return GLib.SOURCE_REMOVE
+        entry[1] += data
+        *lines, entry[1] = entry[1].split(b"\n")
+        for line in lines:
+            try:
+                msg = json.loads(line)
+                if isinstance(msg, dict):
+                    self.handle(msg)
+            except (ValueError, TypeError) as e:
+                log(f"bad message: {e}")
+        return GLib.SOURCE_CONTINUE
+
+    def close(self):
+        SOCK.unlink(missing_ok=True)
+
+
+DEMO = {
+    "items": [{"label": "Screenshot", "icon": "camera-photo-symbolic", "angle": 0},
+              {"label": "Paste", "icon": "edit-paste-symbolic", "angle": 72},
+              {"empty": True, "angle": 144},
+              {"label": "Close window", "icon": "window-close-symbolic", "angle": 216},
+              {"label": "Copy", "icon": "edit-copy-symbolic", "angle": 288}],
+    "selected": 0, "x": 0.1, "y": -0.85,
+    "look": {"radius": 135, "item": 56, "icon": 24, "link": "all", "page": 0, "pages": 3, "page_name": "Everyday"},
+}
+
+
+def render(path, msg):
+    """Development helper: draw one ring into a PNG without layer-shell."""
+    view = RingView()
+    view.show_ring(msg.get("items", []), msg.get("selected", -1), msg.get("look", {}), msg.get("x", 0), msg.get("y", 0))
+    view.anim = None
+    view.tilt_now = [view.vx, view.vy]
+    L = view.L
+    W = H = int(2 * (L.radius + L.item * L.sel_scale / 2 + PAD + L.label_size * 3) + 40)
+    snap = Gtk.Snapshot()
+    cr = snap.append_cairo(Graphene.Rect().init(0, 0, W, H))
+    cr.set_source_rgb(0.25, 0.28, 0.36)
+    cr.paint()
+    del cr
+    view.draw(snap, W, H)
+    node = snap.to_node()
+    for cls in (Gsk.GLRenderer, Gsk.CairoRenderer):
+        try:
+            r = cls.new()
+            r.realize_for_display(Gdk.Display.get_default())
+            break
+        except (GLib.Error, AttributeError, TypeError):
+            continue
+    r.render_texture(node, Graphene.Rect().init(0, 0, W, H)).save_to_png(path)
+    r.unrealize()
+
+
+def main():
+    if "--render" in sys.argv:
+        i = sys.argv.index("--render")
+        out = sys.argv[i + 1]
+        msg = json.loads(Path(sys.argv[i + 2]).read_text()) if len(sys.argv) > i + 2 else DEMO
+        Gtk.init()
+        render(out, msg)
+        print("written:", out)
+        return 0
+    if LayerShell is None:
+        log("gtk4-layer-shell is not installed (Debian/Ubuntu: gir1.2-gtk4layershell-1.0, "
+            "Arch/Fedora: gtk4-layer-shell)")
+        return 0
+    Gtk.init()
+    if not LayerShell.is_supported():
+        log("this desktop has no layer-shell support (GNOME? there the shell extension draws the ring)")
+        return 0
+    ov = Overlay()
+    if not ov.listen():
+        return 0
+    log(f"listening on {SOCK}")
+    loop = GLib.MainLoop()
+    for sig in (2, 15):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *_: (loop.quit(), GLib.SOURCE_REMOVE)[1])
+    try:
+        loop.run()
+    finally:
+        ov.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,7 +11,8 @@ A small daemon that unlocks the extra features of the **Logitech MX Master 4** o
   for gestures and actions
 - **Action ring** (like the one in Logi Options+): hold the haptic thumb button and a radial menu
   appears at the pointer. Move towards an item and release to run it. Each new selection gives a
-  haptic tick. The ring is drawn by a small GNOME Shell extension: a tilting 3D disc with a
+  haptic tick. On GNOME the ring is drawn by a small shell extension (on KDE Plasma and other
+  layer-shell desktops by an experimental overlay): a tilting 3D disc with a
   direction vector, and all items are connected by a line.
 - **Ring editor** (`mxctl edit`): a GTK app with a live preview.
   - Place items on 2–12 positions by clicking or dragging.
@@ -37,15 +38,16 @@ It talks HID++ 2.0 directly via `/dev/hidraw*` and injects input via `/dev/uinpu
 It needs only Python ≥ 3.11 from the standard library, with no other dependencies.
 
 > Tested on Ubuntu 26.04 with GNOME 50 (Wayland). The daemon itself is desktop-independent.
-> Only the visual ring needs GNOME Shell 47–50. Without the extension, the ring still works
-> "blind" with haptic feedback.
+> The visual ring needs GNOME Shell 47–50, or – **experimental and untested** – a Wayland
+> desktop with layer-shell such as KDE Plasma 6, Hyprland or Sway (see below). Without a ring
+> display, the ring still works "blind" with haptic feedback.
 
 ## Install
 
 ```sh
 git clone https://github.com/6Enigma429/mxctl.git
 cd mxctl
-./install.sh          # udev rule (sudo), systemd user service, GNOME extension, mxctl + editor
+./install.sh          # udev rule (sudo), systemd user services, ring display, mxctl + editor
 mxctl info            # should show your mouse, battery, buttons and haptics
 systemctl --user enable --now mxmaster
 ```
@@ -55,6 +57,29 @@ After the first install, log out and back in once so GNOME Shell picks up the ex
 ```sh
 gnome-extensions enable mxctl-ring@mxmaster.local
 ```
+
+### KDE Plasma and other desktops (experimental)
+
+> ⚠️ Not tested yet. Feedback and bug reports from KDE, Hyprland or Sway users are very welcome.
+
+There the ring is drawn by `mxctl-overlay`, a small GTK 4 program using
+[gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell). Install the library first:
+
+```sh
+sudo apt install gir1.2-gtk4layershell-1.0     # Debian / Ubuntu
+sudo pacman -S gtk4-layer-shell                # Arch
+sudo dnf install gtk4-layer-shell              # Fedora
+```
+
+`./install.sh` enables the overlay service automatically when you are not on GNOME. By hand:
+`systemctl --user enable --now mxctl-overlay`.
+
+Known limitations:
+- Wayland does not tell programs where the pointer is, so the ring appears in the **middle of
+  the active screen** instead of at the pointer.
+- On KDE the built-in actions use Plasma's own tools (Spectacle, KWin shortcuts,
+  `plasma-apply-colorscheme`, …). "Notifications" does nothing there.
+- The overlay needs about 40–70 MB of memory, which the GNOME extension does not.
 
 ## Connecting the mouse via Bluetooth (no receiver needed)
 
@@ -177,6 +202,7 @@ An action can be any of the following:
 |---|---|
 | `mxctl` | HID++ 2.0 client. It diverts buttons via `REPROG_CONTROLS_V4` (0x1B04), reads raw XY for gestures, plays haptics via 0x19B0 and diverts the thumb wheel via 0x2150. While a ring with several pages is open, it diverts the main wheel via 0x2121 and gives it back on release. Input is injected via uinput. |
 | `mxctl-editor` | GTK 4 / libadwaita editor for `ring.toml`. It reuses the parsing code from `mxctl` and can show the ring on screen for a quick check. |
+| `mxctl-overlay` | Experimental ring display for layer-shell desktops (KDE Plasma, Hyprland, Sway). Same socket and protocol as the GNOME extension, drawn with GTK 4 and Cairo. |
 | `gnome-extension/` | Listens on `$XDG_RUNTIME_DIR/mxctl-ring.sock` for JSON lines and draws the ring with St/Clutter. `ring.js` is hot-reloaded when it changes, so you don't have to log out. |
 | `70-mxmaster.rules` | Gives the logged-in user access to Logitech hidraw nodes and `/dev/uinput` (`uaccess`). |
 

@@ -528,6 +528,75 @@ BUILTINS = {
     "next-mode": ("Next ring mode", "media-playlist-repeat-symbolic", {"mode": "next"}),
     "previous-mode": ("Previous ring mode", "media-playlist-repeat-symbolic", {"mode": "previous"}),
 }
+# KDE Plasma (experimental): built-ins whose GNOME version does not work there
+def _kshortcut(component: str, name: str) -> dict:
+    return {"command": "dbus-send --session --type=method_call --dest=org.kde.kglobalaccel "
+                       f"/component/{component} org.kde.kglobalaccel.Component.invokeShortcut string:'{name}'"}
+
+
+def _klogout(method: str) -> dict:
+    return {"command": "dbus-send --session --type=method_call --dest=org.kde.LogoutPrompt "
+                       f"/LogoutPrompt org.kde.LogoutPrompt.{method}"}
+
+
+KDE_BUILTINS = {
+    "logout": _klogout("promptLogout"),
+    "power-off": _klogout("promptShutDown"),
+    "reboot": _klogout("promptReboot"),
+    "screenshot-window": {"command": "spectacle --activewindow"},
+    "screencast": {"command": "spectacle --record s"},
+    "overview": _kshortcut("kwin", "Overview"),
+    "app-grid": {"key": "super"},
+    "notifications": {},                    # no equivalent – does nothing
+    "workspace-left": _kshortcut("kwin", "Switch One Desktop to the Left"),
+    "workspace-right": _kshortcut("kwin", "Switch One Desktop to the Right"),
+    "minimize": _kshortcut("kwin", "Window Minimize"),
+    "maximize": _kshortcut("kwin", "Window Maximize"),
+    "dark-mode": {"command": "if plasma-apply-colorscheme --list-schemes | grep -q 'BreezeDark (current'; "
+                             "then plasma-apply-colorscheme BreezeLight; else plasma-apply-colorscheme BreezeDark; fi"},
+    "night-light": _kshortcut("kwin", "Toggle Night Color"),
+    "do-not-disturb": _kshortcut("plasmashell", "toggle do not disturb"),
+    "settings": {"command": "systemsettings"},
+}
+
+
+def desktop() -> str:
+    """"kde", "gnome" or "other" – from the session environment."""
+    d = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    if "KDE" in d or os.environ.get("KDE_FULL_SESSION"):
+        return "kde"
+    return "gnome" if "GNOME" in d else "other"
+
+
+def which(cmd: str) -> str | None:
+    for d in os.get_exec_path():
+        p = os.path.join(d, cmd)
+        if os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def launch_app(app_id: str):
+    """Start an installed app by its desktop file id, with whatever the desktop offers."""
+    app_id = app_id.removesuffix(".desktop")
+    if which("gtk-launch"):
+        return spawn(["gtk-launch", app_id])
+    dirs = [os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))]
+    dirs += os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+    for d in dirs:
+        f = Path(d) / "applications" / f"{app_id}.desktop"
+        if f.is_file():
+            if which("gio"):
+                return spawn(["gio", "launch", str(f)])
+            if which("kioclient"):
+                return spawn(["kioclient", "exec", str(f)])
+    log.warning("cannot launch app %r (no gtk-launch, gio or kioclient, or app not found)", app_id)
+
+
+def open_target(target: str):
+    spawn(["gio", "open", target] if which("gio") else ["xdg-open", target])
+
+
 ACTION_FIELDS = {"key", "button", "command", "script", "open", "app", "mode", "builtin", "haptic", "scroll",
                  "hscroll"}
 
@@ -587,7 +656,8 @@ class Action:
             b = str(spec["builtin"])
             if b not in BUILTINS:
                 raise ValueError(f"unknown built-in action {b!r} (available: {', '.join(BUILTINS)})")
-            spec = {**BUILTINS[b][2], **{k: v for k, v in spec.items() if k != "builtin"}}
+            base = KDE_BUILTINS.get(b, BUILTINS[b][2]) if desktop() == "kde" else BUILTINS[b][2]
+            spec = {**base, **{k: v for k, v in spec.items() if k != "builtin"}}
         self.keys = [key_code(t) for t in spec["key"].split("+")] if spec.get("key") else []
         b = spec.get("button")
         if b and str(b).lower() not in MOUSE_BUTTONS and str(b).upper() not in CODES:
@@ -629,12 +699,12 @@ class Action:
         if self.open:
             target = os.path.expanduser(self.open) if not re.match(r"^\w[\w+.-]*:", self.open) else self.open
             log.info("opening: %s", target)
-            spawn(["gio", "open", target])
+            open_target(target)
         if self.mode:
             ctx.switch_mode(self.mode)
         if self.app:
             log.info("launching app: %s", self.app)
-            spawn(["gtk-launch", self.app.removesuffix(".desktop")])
+            launch_app(self.app)
 
     def release(self, ctx: "Daemon"):
         if self.keys and ctx.kbd:
