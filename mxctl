@@ -1532,13 +1532,13 @@ dead_zone = 40             # mouse travel until an item is selected
 tap = "none"               # short tap without movement (e.g. "@overview")
 hover_haptic = "SUBTLE_COLLISION"
 open_haptic = "WHISPER_COLLISION"
-name = "Main"              # name of this (first) page
+name = "Everyday"          # name of this (first) page
 scroll_steps = 2           # with extra pages: scroll wheel detents (while the ring is open) per page switch
 scroll_invert = false      # false: scrolling up = next page
 page_haptic = "WHISPER_COLLISION"
 
 [ring.layout]              # positions are always mirror-symmetric to the vertical axis, evenly spaced
-slots = 3                  # number of positions (2–12); empty ones are allowed
+slots = 8                  # number of positions (2–12); empty ones are allowed
 shape = "circle"           # circle | arc
 start = "top"              # circle: top | between (two items share the top) – arc: top | bottom
 spread = 180               # arc only: angle covered by the arc
@@ -1581,6 +1581,7 @@ reach = 3.0                # how far the invisible pointer reaches, in dead_zone
 
 # Items: slot 0 is the first position (top, or left end of an arc), counting clockwise.
 # icon = name of an icon from the icon theme (the editor has a picker)
+# Mirror pairs: Copy/Paste, Undo/Redo, Last window/Activities.
 [[ring.items]]
 slot = 0
 label = "Screenshot"
@@ -1589,25 +1590,127 @@ action = "@screenshot"
 
 [[ring.items]]
 slot = 1
-label = "Terminal"
-icon = "utilities-terminal-symbolic"
-action = { command = "ptyxis --new-window" }
+label = "Paste"
+icon = "edit-paste-symbolic"
+action = "ctrl+v"
 
 [[ring.items]]
 slot = 2
+label = "Redo"
+icon = "edit-redo-symbolic"
+action = "ctrl+shift+z"
+
+[[ring.items]]
+slot = 3
+label = "Activities"
+icon = "view-grid-symbolic"
+action = "@overview"
+
+[[ring.items]]
+slot = 4
 label = "Close window"
 icon = "window-close-symbolic"
-action = { builtin = "close-window", haptic = "DAMP_COLLISION" }
+action = "@close-window"
 
-# More pages (up to 9): hold the ring button and scroll to switch. Same look, own items and layout.
-# [[ring.pages]]
-# name = "Media"
-# layout = { slots = 4 }
-# [[ring.pages.items]]
-# slot = 0
-# label = "Play/Pause"
-# icon = "media-playback-start-symbolic"
-# action = "@play-pause"
+[[ring.items]]
+slot = 5
+label = "Last window"
+icon = "view-dual-symbolic"
+action = "@switch-window"
+
+[[ring.items]]
+slot = 6
+label = "Undo"
+icon = "edit-undo-symbolic"
+action = "ctrl+z"
+
+[[ring.items]]
+slot = 7
+label = "Copy"
+icon = "edit-copy-symbolic"
+action = "ctrl+c"
+
+# Another page: hold the ring button and scroll up (2 notches) to get here.
+[[ring.pages]]
+name = "Media"
+layout = { slots = 6, shape = "circle", start = "top" }
+
+[[ring.pages.items]]
+slot = 0
+label = "Play / pause"
+icon = "media-playback-start-symbolic"
+action = "@play-pause"
+
+[[ring.pages.items]]
+slot = 1
+label = "Next track"
+icon = "media-skip-forward-symbolic"
+action = "@next"
+
+[[ring.pages.items]]
+slot = 2
+label = "Volume up"
+icon = "audio-volume-high-symbolic"
+action = "@volume-up"
+
+[[ring.pages.items]]
+slot = 3
+label = "Mute"
+icon = "audio-volume-muted-symbolic"
+action = "@mute"
+
+[[ring.pages.items]]
+slot = 4
+label = "Volume down"
+icon = "audio-volume-low-symbolic"
+action = "@volume-down"
+
+[[ring.pages.items]]
+slot = 5
+label = "Previous track"
+icon = "media-skip-backward-symbolic"
+action = "@previous"
+
+# Another page: hold the ring button and scroll up (2 notches) to get here.
+[[ring.pages]]
+name = "System"
+layout = { slots = 6, shape = "circle", start = "top" }
+
+[[ring.pages.items]]
+slot = 0
+label = "Lock screen"
+icon = "system-lock-screen-symbolic"
+action = "@lock"
+
+[[ring.pages.items]]
+slot = 1
+label = "Do not disturb"
+icon = "notifications-disabled-symbolic"
+action = "@do-not-disturb"
+
+[[ring.pages.items]]
+slot = 2
+label = "Settings"
+icon = "emblem-system-symbolic"
+action = "@settings"
+
+[[ring.pages.items]]
+slot = 3
+label = "Mute microphone"
+icon = "microphone-sensitivity-muted-symbolic"
+action = "@mic-mute"
+
+[[ring.pages.items]]
+slot = 4
+label = "Files"
+icon = "folder-symbolic"
+action = "@files"
+
+[[ring.pages.items]]
+slot = 5
+label = "Dark mode"
+icon = "daytime-sunset-symbolic"
+action = "@dark-mode"
 """
 
 EXAMPLE_SCRIPT = """\
