@@ -40,7 +40,7 @@ def _load_mxctl():
 
 mx = _load_mxctl()
 
-GENERAL = {"mode": "", "enabled": True, "button": "haptic", "delay": 150, "dead_zone": 40, "tap": "none",
+GENERAL = {"mode": "", "enabled": True, "button": "haptic", "delay": 150, "settle": 100, "dead_zone": 40, "tap": "none",
            "hover_haptic": "SUBTLE_COLLISION", "open_haptic": "WHISPER_COLLISION",
            "scroll_steps": 2, "scroll_invert": False, "page_haptic": "WHISPER_COLLISION"}
 ACTION_TYPES = [
@@ -1316,6 +1316,9 @@ class Editor(Adw.ApplicationWindow):
                         subtitle="Hold it to open the ring"))
         g.add(spin_row("Delay", st["delay"], 0, 1000, 10, self.gset("delay"),
                        subtitle="ms to hold before the ring appears (moving shows it at once)"))
+        g.add(spin_row("Settle time", st["settle"], 0, 300, 10, self.gset("settle"),
+                       subtitle="ms after the press in which movement is ignored, so leftover "
+                                "motion does not pre-aim the ring"))
         g.add(Adw.ActionRow(title="Neutral zone", subtitle="Size and look: Look → Center marker",
                             css_classes=["dim-label"]))
         tap = Adw.EntryRow(title="Short tap (no movement)", text=st["tap"] if isinstance(st["tap"], str) else "")

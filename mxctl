@@ -765,7 +765,7 @@ class RingItem:
         self.action = Action(spec.get("action", "none"))
 
 
-RING_FIELDS = {"enabled", "mode", "button", "delay", "dead_zone", "tap", "hover_haptic", "open_haptic",
+RING_FIELDS = {"enabled", "mode", "button", "delay", "settle", "dead_zone", "tap", "hover_haptic", "open_haptic",
                "items", "look", "layout", "name", "pages", "scroll_steps", "scroll_invert", "page_haptic"}
 PAGE_FIELDS = {"name", "layout", "items"}
 MAX_PAGES = 10         # main page + up to nine more, switched with the scroll wheel while the ring is open
@@ -824,6 +824,7 @@ class RingConfig:
         self.mode = str(d.get("mode", ""))        # name of the saved mode this ring came from
         self.button = resolve_cid(str(d.get("button", "haptic")))
         self.delay = int(d.get("delay", 150)) / 1000
+        self.settle = max(0, int(d.get("settle", 100))) / 1000   # ignore movement right after the press
         self.dead_zone = int(d.get("dead_zone", 40))
         self.tap = Action(d.get("tap", "none"))
         self.hover_haptic = parse_waveform(d.get("hover_haptic", "SUBTLE_COLLISION"))
@@ -1315,7 +1316,7 @@ class Daemon:
         rc = self.cfg.ring
         if rc and cid == rc.button:
             self.ring = {"t0": time.monotonic(), "x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0,
-                         "shown": False, "sel": -1, "page": 0, "acc": 0, "cool": 0.0}
+                         "shown": False, "sel": -1, "page": 0, "acc": 0, "cool": 0.0, "junk": [0, 0]}
             if len(rc.pages) > 1 and rc.scroll_steps:
                 self.wheel_set(True)
             return
@@ -1363,6 +1364,8 @@ class Daemon:
     def ring_show(self, switch: int = 0):
         r, rc = self.ring, self.cfg.ring
         if not r["shown"] and not switch:
+            if r["sel"] < 0:          # opened by the delay: whatever drifted so far is not a choice
+                r["x"] = r["y"] = r["vx"] = r["vy"] = 0.0
             self.haptic(rc.open_haptic)
         r["shown"] = True
         self.ring_ui.send({"cmd": "show", "selected": r["sel"], "look": rc.look_for(r["page"], switch),
@@ -1410,6 +1413,16 @@ class Daemon:
 
     def ring_move(self, dx: int, dy: int):
         r, rc = self.ring, self.cfg.ring
+        if not r["shown"] and time.monotonic() - r["t0"] < rc.settle:
+            # the hand is still coasting from the last movement / the press jolts the mouse:
+            # counting this would pre-aim the ring in a direction nobody chose
+            r["junk"][0] += dx
+            r["junk"][1] += dy
+            return
+        if r["junk"]:
+            if any(r["junk"]):
+                log.debug("ring: ignored %+d,%+d of movement right after the press", *r["junk"])
+            r["junk"] = None
         x, y = r["x"] + dx, r["y"] + dy
         lim = rc.dead_zone * rc.reach               # virtual pointer stays close to the ring
         mag = math.hypot(x, y)
@@ -1598,6 +1611,7 @@ DEFAULT_RING = """\
 enabled = true
 button = "haptic"          # thumb panel with haptics
 delay = 150                # ms to hold until the ring appears (movement shows it immediately)
+settle = 100               # ms after the press in which movement is ignored (hand still coasting)
 dead_zone = 40             # mouse travel until an item is selected
 tap = "none"               # short tap without movement (e.g. "@overview")
 hover_haptic = "SUBTLE_COLLISION"
