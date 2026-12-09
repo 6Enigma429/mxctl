@@ -996,6 +996,7 @@ class Config:
         self.haptic_level = dev.get("haptic_level")
         g = data.get("gesture", {})
         self.threshold = int(g.get("threshold", 50))
+        self.gesture_settle = max(0, int(g.get("settle", 100))) / 1000   # ignore movement right after the press
         self.gesture_feedback = parse_waveform(g.get("feedback", "SUBTLE_COLLISION"))
         self.buttons = {}
         for name, spec in data.get("buttons", {}).items():
@@ -1311,7 +1312,7 @@ class Daemon:
         if self.watch:
             print(f"  ▼ {name:<16} pressed    (CID {cid:#06x})", flush=True)
             if self.diverted.get(cid):
-                self.gest[cid] = [0, 0, None]
+                self.gest[cid] = [0, 0, None, time.monotonic()]
             return
         rc = self.cfg.ring
         if rc and cid == rc.button:
@@ -1324,7 +1325,7 @@ class Daemon:
         if not bc:
             return
         if bc.gesture:
-            self.gest[cid] = [0, 0, None]
+            self.gest[cid] = [0, 0, None, time.monotonic()]
         else:
             log.debug("%s → %s", name, bc.press.desc)
             bc.press.press(self)
@@ -1347,7 +1348,7 @@ class Daemon:
             d = self.direction(g) if g else None
             act = bc.gesture.get(d or "tap")
             if act:
-                log.debug("%s %s → %s", name, d or "tap", act.desc)
+                log.info("%s %s → %s", name, d or "tap", act.desc)
                 act.fire(self)
         else:
             bc.press.release(self)
@@ -1475,7 +1476,10 @@ class Daemon:
     def on_raw_xy(self, dx: int, dy: int):
         if self.ring:
             self.ring_move(dx, dy)
+        now = time.monotonic()
         for cid, g in self.gest.items():
+            if now - g[3] < self.cfg.gesture_settle:
+                continue          # hand still coasting / press jolt: not a gesture yet
             g[0] += dx
             g[1] += dy
             d = self.direction(g)
@@ -1567,6 +1571,7 @@ haptic_level = 60          # strength 0–100 (0 = off); remove the line to leav
 
 [gesture]
 threshold = 50             # travel (mouse units) after which movement with a held button counts as a gesture
+settle = 100               # ms after the press in which movement is ignored (hand still coasting)
 feedback = "SUBTLE_COLLISION"   # haptic as soon as a gesture direction is recognized ("" = off)
 
 # ── Buttons ────────────────────────────────────────────────────────────
